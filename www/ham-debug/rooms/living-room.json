@@ -94,7 +94,7 @@
    "id": "fan-mwhi1xx2",
    "kind": "fan",
    "name": "Family Room Fan",
-   "entity": "switch.liv_fan_pl",
+   "entity": "fan.liv_fan",
    "x": 63,
    "y": 6
   },
@@ -202,6 +202,6 @@
   "input_text.living_room_occupancy_reason",
   "input_text.living_room_lights_reason",
   "fan.herr_cleany",
-  "switch.liv_fan_pl"
+  "fan.liv_fan"
  ]
 }
