@@ -62,10 +62,6 @@ input_boolean:
   pocket_sign_battery_test:
     name: Battery warning test mode
     icon: mdi:battery-alert-variant-outline
-  # On = the camera automation (not a person) last turned the office lights off.
-  office_lights_auto_off:
-    name: Office lights last turned off automatically
-    icon: mdi:lightbulb-auto-outline
   # Off = the original ai_task check with its 5-minute recheck.
   office_vision_enabled:
     name: Office vision classifier

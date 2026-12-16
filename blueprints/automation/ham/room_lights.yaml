@@ -6,6 +6,10 @@ blueprint:
     the two occupancy transitions, so a light turned off by hand stays off until
     the room has gone vacant and is entered again, and a light that is already on
     is left as it is.
+    House-wide: input_boolean.motion_lights_master off pauses every room (no on, no
+    off). Lights only turn ON between input_datetime.motion_lights_start and
+    motion_lights_end (an end earlier than the start crosses midnight; equal means
+    all day). Turning off when the room empties ignores the window.
   domain: automation
   input:
     occupied:
@@ -77,10 +81,32 @@ variables:
 actions:
   - choose:
       - conditions:
+          - condition: state
+            entity_id: input_boolean.motion_lights_master
+            state: "off"
+        sequence:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ reason }}"
+            data:
+              value: "{{ stamp }} nothing done: motion lights master is off"
+      - conditions:
           - condition: trigger
             id: occupied
         sequence:
           - choose:
+              - conditions:
+                  - condition: not
+                    conditions:
+                      - condition: time
+                        after: input_datetime.motion_lights_start
+                        before: input_datetime.motion_lights_end
+                sequence:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ reason }}"
+                    data:
+                      value: "{{ stamp }} not switched: outside the motion lights hours"
               - conditions:
                   - condition: template
                     value_template: >-

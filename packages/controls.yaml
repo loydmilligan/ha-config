@@ -1,5 +1,5 @@
-# Controls helpers — Phase 1 (ha-manager, 2026-11-17). Helpers only: NOTHING reads these yet,
-# so adding this package changes no behaviour. Plan and backlog: tela pages 1500 and 1496
+# Controls helpers — Phase 1 (ha-manager, 2026-11-17). Wired so far: the sleep schedule, and
+# (2026-12-16) the motion lights master and start/end times, read by ham/room_lights.yaml. Plan and backlog: tela pages 1500 and 1496
 # (HC-001 … HC-020); dashboard: /house-controls.
 #
 # Like packages/rooms.yaml, helpers carry no `initial:` so later tuning survives restarts.
@@ -103,7 +103,7 @@ input_number:
     icon: mdi:fan-clock
 
 # ───────────────────────── Read-only occupancy for the office ─────────────────────────
-# The office lights follow the two radar sensors ("Office Lights by Radar"). This sensor only
+# The office lights follow the same sensors through packages/rooms.yaml. This sensor only
 # READS the radar so other automations (the fans, Phase 5) have one entity to consume. It
 # writes nothing, so the one-writer rule is unaffected.
 # 2026-11-25 (Matt): the camera/AI poll was retired, so occupied = radar only. Before that,

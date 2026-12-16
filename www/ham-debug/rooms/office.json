@@ -1,0 +1,342 @@
+{
+ "format": "room-drawer/2",
+ "name": "office",
+ "units": "inches",
+ "note": "x grows to the right, y grows down the page; facing is degrees clockwise from up. Layout and intent only: radar zones must be calibrated in the sensor frame with a walk.",
+ "room": {
+  "closed": true,
+  "corners": [
+   [
+    0,
+    0
+   ],
+   [
+    160,
+    0
+   ],
+   [
+    160,
+    124
+   ],
+   [
+    0,
+    124
+   ]
+  ]
+ },
+ "devices": [
+  {
+   "id": "sensor",
+   "kind": "radar",
+   "name": "Everything Presence Lite",
+   "x": 0,
+   "y": 0,
+   "facing": 145,
+   "height": 80,
+   "fov": 120,
+   "range": 236,
+   "entity": "binary_sensor.everything_presence_lite_cadb3c_zone_3_occupancy"
+  },
+  {
+   "id": "radar-mwg5a5tz",
+   "kind": "radar",
+   "name": "SonoffMMwave",
+   "entity": "binary_sensor.off_mara_pr_occupancy",
+   "x": 144,
+   "y": 12,
+   "facing": 185,
+   "height": 12
+  },
+  {
+   "id": "camera-mwg5f2dl",
+   "kind": "camera",
+   "name": "Amcrest Dome Camera",
+   "entity": "binary_sensor.office_camera_motion_detected",
+   "x": 144,
+   "y": 18,
+   "facing": 255,
+   "height": 24
+  },
+  {
+   "id": "light-mwg5hqb9",
+   "kind": "light",
+   "name": "Office light 1",
+   "entity": "light.off_lt1",
+   "x": 72,
+   "y": 54
+  },
+  {
+   "id": "light-mwg5hsqz",
+   "kind": "light",
+   "name": "Office light 2",
+   "entity": "light.off_lt2",
+   "x": 72,
+   "y": 66
+  },
+  {
+   "id": "light-mwg5hveb",
+   "kind": "light",
+   "name": "Office light 3",
+   "entity": "light.off_lt3",
+   "x": 84,
+   "y": 66
+  },
+  {
+   "id": "light-mwg5hxj6",
+   "kind": "light",
+   "name": "Office light 4",
+   "entity": "light.off_lt4",
+   "x": 84,
+   "y": 54
+  },
+  {
+   "id": "hue-tap",
+   "kind": "button",
+   "name": "Hue 4-button remote",
+   "entity": "event.off_sw_action",
+   "x": 156,
+   "y": 10,
+   "height": 42
+  }
+ ],
+ "items": [
+  {
+   "kind": "zone",
+   "name": "Matt Rolltop Desk",
+   "points": [
+    [
+     0,
+     24
+    ],
+    [
+     54,
+     24
+    ],
+    [
+     54,
+     108
+    ],
+    [
+     0,
+     108
+    ]
+   ],
+   "entity": "binary_sensor.everything_presence_lite_cadb3c_zone_1_occupancy"
+  },
+  {
+   "kind": "zone",
+   "name": "Mara Desk",
+   "points": [
+    [
+     96,
+     66
+    ],
+    [
+     159,
+     66
+    ],
+    [
+     159,
+     123
+    ],
+    [
+     96,
+     123
+    ]
+   ],
+   "entity": "binary_sensor.off_mara_pr_occupancy"
+  },
+  {
+   "kind": "ignore",
+   "name": "ProBreeze Fan",
+   "points": [
+    [
+     0,
+     84
+    ],
+    [
+     27,
+     84
+    ],
+    [
+     27,
+     120
+    ],
+    [
+     0,
+     120
+    ]
+   ]
+  },
+  {
+   "kind": "door",
+   "name": "to Kitchen",
+   "points": [
+    [
+     117,
+     0
+    ],
+    [
+     144,
+     0
+    ]
+   ]
+  },
+  {
+   "kind": "door",
+   "name": "to Hallway",
+   "points": [
+    [
+     6,
+     0
+    ],
+    [
+     33,
+     0
+    ]
+   ]
+  },
+  {
+   "kind": "door",
+   "name": "to Living Room",
+   "points": [
+    [
+     54,
+     123
+    ],
+    [
+     117,
+     123
+    ]
+   ]
+  },
+  {
+   "kind": "fixture",
+   "name": "Mara Corner desk",
+   "points": [
+    [
+     111,
+     102
+    ],
+    [
+     159,
+     102
+    ],
+    [
+     159,
+     123
+    ],
+    [
+     111,
+     123
+    ]
+   ],
+   "subtype": "desk"
+  },
+  {
+   "kind": "fixture",
+   "name": "desk",
+   "points": [
+    [
+     135,
+     75
+    ],
+    [
+     159,
+     75
+    ],
+    [
+     159,
+     102
+    ],
+    [
+     135,
+     102
+    ]
+   ],
+   "subtype": "desk"
+  },
+  {
+   "kind": "fixture",
+   "name": "Rolltop Desk",
+   "points": [
+    [
+     0,
+     27
+    ],
+    [
+     33,
+     27
+    ],
+    [
+     33,
+     108
+    ],
+    [
+     0,
+     108
+    ]
+   ],
+   "subtype": "desk"
+  },
+  {
+   "kind": "fixture",
+   "name": "Console Table",
+   "points": [
+    [
+     42,
+     0
+    ],
+    [
+     114,
+     0
+    ],
+    [
+     114,
+     12
+    ],
+    [
+     42,
+     12
+    ]
+   ],
+   "subtype": "vanity"
+  },
+  {
+   "kind": "fixture",
+   "name": "IT cabinet",
+   "points": [
+    [
+     144,
+     3
+    ],
+    [
+     159,
+     3
+    ],
+    [
+     159,
+     51
+    ],
+    [
+     144,
+     51
+    ]
+   ],
+   "subtype": "vanity"
+  }
+ ],
+ "watch": [
+  "binary_sensor.office_presence_radar",
+  "binary_sensor.everything_presence_lite_cadb3c_zone_3_occupancy",
+  "binary_sensor.everything_presence_lite_cadb3c_zone_1_occupancy",
+  "binary_sensor.off_mara_pr_occupancy",
+  "binary_sensor.office_camera_motion_detected",
+  "light.off_lt1",
+  "light.off_lt2",
+  "light.off_lt3",
+  "light.off_lt4",
+  "event.off_sw_action",
+  "input_select.office_presence_state"
+ ]
+}

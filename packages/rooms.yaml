@@ -44,6 +44,12 @@ input_boolean:
   laundry_room_motion_lights:
     name: Laundry room motion lights enabled
     icon: mdi:lightbulb-auto
+  office_occupied:
+    name: Office occupied (motion lights)
+    icon: mdi:account-check
+  office_motion_lights:
+    name: Office motion lights enabled
+    icon: mdi:lightbulb-auto
 
 input_number:
   hallway_vacancy_hold:
@@ -78,6 +84,14 @@ input_number:
     unit_of_measurement: min
     mode: box
     icon: mdi:timer-sand
+  office_vacancy_hold:
+    name: "Office: quiet time before vacant"
+    min: 0.5
+    max: 60
+    step: 0.5
+    unit_of_measurement: min
+    mode: box
+    icon: mdi:timer-sand
 
 input_text:
   hallway_occupancy_reason:
@@ -103,6 +117,12 @@ input_text:
     max: 255
   laundry_room_lights_reason:
     name: "Laundry room: last light action"
+    max: 255
+  office_occupancy_reason:
+    name: "Office: last occupancy change"
+    max: 255
+  office_lights_reason:
+    name: "Office: last light action"
     max: 255
 
 # ───────────────────────── Light groups ─────────────────────────
@@ -240,6 +260,36 @@ automation:
         enabled: input_boolean.laundry_room_motion_lights
         sleep_behavior: dim
         reason: input_text.laundry_room_lights_reason
+
+  # ── Office: the Everything Presence Lite (office floor and Matt's desk zones) and the
+  # Sonoff mmWave at Mara's desk. Replaced "Office Lights by Radar" on 2026-12-16, which
+  # ran at any hour and turned the lights on all night. No motion lights in sleep mode.
+  - id: ham_office_occupancy
+    alias: "[Office] Activity → occupied"
+    use_blueprint:
+      path: ham/room_occupancy.yaml
+      input:
+        occupied: input_boolean.office_occupied
+        activity_entities:
+          - binary_sensor.everything_presence_lite_cadb3c_zone_3_occupancy
+          - binary_sensor.everything_presence_lite_cadb3c_zone_1_occupancy
+          - binary_sensor.off_mara_pr_occupancy
+        vacancy_hold: input_number.office_vacancy_hold
+        reason: input_text.office_occupancy_reason
+  - id: ham_office_lights
+    alias: "[Office] Occupied → lights"
+    use_blueprint:
+      path: ham/room_lights.yaml
+      input:
+        occupied: input_boolean.office_occupied
+        lights:
+          - light.off_lt1
+          - light.off_lt2
+          - light.off_lt3
+          - light.off_lt4
+        enabled: input_boolean.office_motion_lights
+        sleep_behavior: skip
+        reason: input_text.office_lights_reason
 
   # ── Laundry buttons: the SONOFF button (single press) and the button on the
   # SwitchBot back door sensor across the room (2026-11-24) both toggle all four
