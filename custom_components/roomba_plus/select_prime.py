@@ -17,7 +17,8 @@ WHAT IS OFFERED AND WHAT IS NOT.
 per-room operating-mode defaults, mapped to the profiles the app calls
 light, normal and deep. 1 and 0 have never been observed, so they are not
 offered: a level the robot rejects would fail silently, and a level that
-means something else entirely would be worse.
+means something else entirely would be worse. Since 4.8 it is not written
+to the robot's settings but sent with each start (PrimeSuctionLevelSelect).
 
 `padWetness` is offered for the pad plate only (`prime_pad_wetness`,
 `padWetness.padPlate`), and only where the robot reports a wetness
@@ -31,6 +32,7 @@ selects, one per pad type, because its wire format has two fields.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -51,9 +53,18 @@ from .entity import IRobotEntity
 import contextlib
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .prime_room_map import SIGNAL_PRIME_ROOM_NAMES
-from .room_cleaning import ZID_PREFIX
+from .commands import ZID_PREFIX
 from .structural_failures import record_failure, record_success
 from .const import DOMAIN
+from .robot_log import robot_logger
+from .prime_rest import prime_rest
+from .prime_start_choice import (
+    SIGNAL_SUCTION_PICK,
+    last_start_command,
+    prime_suction_choice,
+    set_prime_suction_pick,
+    start_marker,
+)
 
 if TYPE_CHECKING:
     from .models import RoombaConfigEntry
@@ -68,8 +79,14 @@ _LOGGER = logging.getLogger(__name__)
 #:     2 -> "light"    3 -> "normal"    4 -> "deep"
 #:
 #: The option strings are the profile names rather than the numbers,
-#: because that is what the iRobot app shows and what a user recognises.
+#: because that is what the iRobot app showed and what a user recognises.
 #: Automations should target them by name for the same reason.
+#:
+#: SHOWN BY THE LEVEL'S NAME (4.8). The app calls the levels Low, Medium,
+#: High, Maximum (3.4.1; the enum is LOW=1 .. TURBO=4), and its Standard
+#: is 2 (APK_SAUGSTUFE_RECHERCHE). So "light" (2) shows as Medium,
+#: "normal" (3) as High, "deep" (4) as Maximum, as the sensor names the
+#: same numbers. The option keys stay until 5.0: automations name them.
 SUCTION_LEVELS: dict[int, str] = {2: "light", 3: "normal", 4: "deep"}
 
 
@@ -856,11 +873,20 @@ class PrimeSettingSelect(IRobotEntity, SelectEntity):
             None,
         )
         if wire_value is None:
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._config_entry).warning(
                 "roomba_plus: %r is not a known option for %s",
                 option, self.entity_description.key,
             )
             return
+        # THE WRITE, IN THE LOG (#279). The robot's answers are logged by
+        # the status coordinator, one line per `rw-settings` report; this
+        # line puts the write between them.
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            robot_logger(_LOGGER, self._config_entry).debug(
+                "roomba_plus: %s: writing %s=%d (%s), was %s",
+                self.entity_description.key, self.entity_description.wire_key,
+                wire_value, option, self.current_option,
+            )
         await robot.set_setting(self.entity_description.wire_key, wire_value)
         # Optimistic, then corrected by the coordinator: the shadow delta
         # arrives within a second or two, and leaving the UI on the old
@@ -1001,11 +1027,11 @@ class PrimeMapSelect(IRobotEntity, RestoreEntity, SelectEntity):
         wrong trade -- the same reasoning the rooms map itself uses for
         its version check.
         """
-        robot = self._config_entry.runtime_data.prime_robot
-        if robot is None:
+        rest = prime_rest(self._config_entry.runtime_data)
+        if rest is None:
             return
         try:
-            versions = await robot.get_active_map_versions()
+            versions = await rest.get_active_map_versions()
             record_success("map name read")
         except Exception:  # noqa: BLE001
             record_failure("map name read", "listing map names")
@@ -1190,36 +1216,11 @@ class PrimeCleaningModeSelect(IRobotEntity, RestoreEntity, SelectEntity):
 
     def _last_start(self) -> dict[str, Any] | None:
         """The robot's last command when it was a `start`, else None."""
-        coordinator = getattr(
-            self._config_entry.runtime_data, "prime_status_coordinator", None
-        )
-        shadows = getattr(coordinator, "data", None)
-        if not isinstance(shadows, dict):
-            from . import roomba_reported_state  # noqa: PLC0415
-
-            roomba = getattr(self._config_entry.runtime_data, "roomba", None)
-            state = roomba_reported_state(roomba) if roomba is not None else None
-            if isinstance(state, dict):
-                shadows = {"rw-software": {"lastCommand": state.get("lastCommand")}}
-        if not isinstance(shadows, dict):
-            return None
-        software = shadows.get("rw-software")
-        last = software.get("lastCommand") if isinstance(software, dict) else None
-        if not isinstance(last, dict) or last.get("command") != "start":
-            return None
-        return last
+        return last_start_command(self._config_entry)
 
     def _start_marker(self) -> Any:
-        """What tells one start from the next: its `time`, or the whole
-        command when it has none. JSON-safe, for the restore data."""
-        last = self._last_start()
-        if last is None:
-            return None
-        if last.get("time") is not None:
-            return last.get("time")
-        import json  # noqa: PLC0415
-
-        return json.dumps(last, sort_keys=True, default=str)
+        """What tells one start from the next (prime_start_choice)."""
+        return start_marker(self._config_entry)
 
     def _mode_from_last_start(self) -> str | None:
         """The mode of the robot's last START command, if it had one.
@@ -1319,6 +1320,109 @@ class PrimeCleaningModeSelect(IRobotEntity, RestoreEntity, SelectEntity):
 
 
 
+class PrimeSuctionLevelSelect(IRobotEntity, RestoreEntity, SelectEntity):
+    """The suction level a clean started from Home Assistant carries.
+
+    NO LONGER A ROBOT SETTING (4.8-13, #279). It wrote
+    `rw-settings.suctionLevel`, which the iRobot app never writes: the
+    app sends the level with each start. A lowered level written there
+    came back one step higher on @rafgirao's Max 600, from the robot
+    itself. Now a pick goes out with the region starts Home Assistant
+    sends until the robot starts again (prime_start_choice, commands.
+    region_suction); without one the select shows, for information
+    only, the level the robot last started with. The robot's stored
+    setting is still the suction level sensor's.
+
+    Same entity and options as before: the unique id is the setting
+    select's, and the option keys stay until 5.0.
+    """
+    _live_state = True
+
+    _attr_has_entity_name = True
+    entity_description: PrimeSelectDescription
+
+    def __init__(
+        self,
+        blid: str,
+        config_entry: RoombaConfigEntry,
+        description: PrimeSelectDescription,
+    ) -> None:
+        IRobotEntity.__init__(
+            self, roomba=None, blid=blid, config_entry=config_entry
+        )
+        self.entity_description = description
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{self.robot_unique_id}_{description.key}"
+        self._values = description.values
+
+    @property
+    def suggested_object_id(self) -> str:
+        return self.entity_description.key
+
+    @property
+    def current_option(self) -> str | None:
+        level = prime_suction_choice(self._config_entry)
+        if level is None:
+            return None
+        # A level outside the three shows as its number, as before.
+        return self._values.get(level) or str(level)
+
+    @property
+    def options(self) -> list[str]:
+        base = list(self._values.values())
+        current = self.current_option
+        if current is not None and current not in base:
+            return [*base, current]
+        return base
+
+    async def async_select_option(self, option: str) -> None:
+        level = next((v for v, name in self._values.items() if name == option), None)
+        if level is None and option.isdigit():
+            level = int(option)
+        if level is None:
+            raise ServiceValidationError(
+                f"{option} is not one of this robot's suction levels",
+                translation_domain=DOMAIN, translation_key="not_a_suction_level",
+                translation_placeholders={"fan_speed": str(option)},
+            )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            robot_logger(_LOGGER, self._config_entry).debug(
+                "roomba_plus: suction level %d (%s) picked for the next start, was %s",
+                level, option, self.current_option,
+            )
+        set_prime_suction_pick(getattr(self, "hass", None), self._config_entry, level)
+        self.async_write_ha_state()
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        """The pick and the start it was made after, for a restart."""
+        pick = self._config_entry.runtime_data.prime_suction_pick
+        if pick is None:
+            return None
+        return RestoredExtraData({"level": pick[0], "choice_base": pick[1]})
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        extra = await self.async_get_last_extra_data()
+        data = extra.as_dict() if extra is not None else {}
+        if isinstance(data.get("level"), int) and "choice_base" in data:
+            set_prime_suction_pick(
+                None, self._config_entry, int(data["level"]), data["choice_base"],
+            )
+        coordinator = self._config_entry.runtime_data.prime_status_coordinator
+        if coordinator is not None:
+            self.async_on_remove(
+                coordinator.async_add_listener(self.async_write_ha_state)
+            )
+        from homeassistant.helpers.dispatcher import async_dispatcher_connect  # noqa: PLC0415
+
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass,
+            SIGNAL_SUCTION_PICK.format(self._config_entry.runtime_data.blid),
+            self.async_write_ha_state,
+        ))
+
+
 def _robot_sku(config_entry: RoombaConfigEntry) -> str | None:
     """This robot's SKU, for the per-product-mode option lists.
 
@@ -1398,6 +1502,29 @@ def _is_zone_segment(segment_id: str) -> bool:
     ].startswith(ZID_PREFIX)
 
 
+#: How long the zone list goes without a full read from the cloud, at
+#: most, when the robot reports no map change (`_on_status_update`).
+_ZONE_LIST_READ_EVERY = 15 * 60
+
+
+def _map_signature(data: Any) -> tuple[tuple[str, str], ...] | None:
+    """(map id, active version) of every map the robot reports in
+    `ro-currentstate.p2maps`, or None when it reports none. A retrained
+    or edited map gets a new active version."""
+    current = (data or {}).get("ro-currentstate") if isinstance(data, dict) else None
+    p2maps = (current or {}).get("p2maps") if isinstance(current, dict) else None
+    if not isinstance(p2maps, list):
+        return None
+    return tuple(sorted(
+        (
+            str(entry.get("p2map_id") or ""),
+            str(entry.get("active_p2mapv_id") or entry.get("last_p2mapv_ts") or ""),
+        )
+        for entry in p2maps
+        if isinstance(entry, dict)
+    ))
+
+
 class PrimeZoneSelect(IRobotEntity, SelectEntity):
     """Which room or zone the Prime clean-zone button will send the robot to.
 
@@ -1433,9 +1560,20 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
         self._selected: str | None = None
         #: name -> segment id, refreshed on every read.
         self._segments: dict[str, str] = {}
+        #: The zone rooms last written to the state: the rooms map
+        #: changes prime_zone_rooms before it signals, so a comparison
+        #: made after the signal saw no change (review 4.8, C5).
+        self._written_zone_rooms: dict[str, str] = {}
         self._segment_maps: dict[str, str] = {}
         self._robot_on_map: str | None = None
         self._robot_map_is_live: bool = False
+        #: The maps' names from the last full read, for the robot's
+        #: floor between reads.
+        self._map_names: dict[str, str] = {}
+        #: What `p2maps` said at the last full read that worked, and when.
+        self._map_signature: tuple[tuple[str, str], ...] | None = None
+        self._last_full_read = time.monotonic()
+        self._reload_running = False
 
     async def async_added_to_hass(self) -> None:
         """Load the room and zone list once the entity is registered.
@@ -1498,39 +1636,125 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
             self._config_entry.runtime_data, "prime_status_coordinator", None
         )
         if coordinator is not None:
+            self._map_signature = _map_signature(coordinator.data)
             self.async_on_remove(
-                coordinator.async_add_listener(self._schedule_segment_reload)
+                coordinator.async_add_listener(self._on_status_update)
             )
 
     @callback
-    def _schedule_segment_reload(self) -> None:
+    def _on_status_update(self) -> None:
+        """A full read only when a map changed, or every 15 minutes.
+
+        IT READ THE CLOUD ON EVERY STATUS MESSAGE (review 4.8.0b4, F3):
+        the list of maps and each map's metadata, several requests a
+        message, and a Prime robot sends a message every few seconds
+        while it cleans. For a list that changes when somebody edits a
+        map in the app.
+
+        A changed map shows as a new active version in `p2maps`, so that
+        reads at once. Whether every edit shows there has not been seen
+        on a real robot; the read every 15 minutes is there for an edit
+        that does not, and costs a few requests an hour. Between reads
+        only the robot's floor is updated, from the status itself.
+        """
+        coordinator = getattr(
+            self._config_entry.runtime_data, "prime_status_coordinator", None
+        )
+        signature = _map_signature(getattr(coordinator, "data", None))
+        # A list not read yet, or whose last read failed, is due at once:
+        # the signature and the time move only with a read that worked
+        # (review before 4.8.0, F4), and one read at a time.
+        due = (
+            not self._segments
+            or time.monotonic() - self._last_full_read >= _ZONE_LIST_READ_EVERY
+        )
+        if signature != self._map_signature or due:
+            if not self._reload_running:
+                self._schedule_segment_reload(signature)
+            return
+        self._config_entry.async_create_background_task(
+            self.hass,
+            self._async_update_where(),
+            name=f"roomba_plus_zone_select_where_{self._blid}",
+        )
+
+    async def _async_update_where(self) -> None:
+        """The robot's floor from the status, without the cloud."""
+        from .room_cleaning import async_get_room_cleaning_backend  # noqa: PLC0415
+
+        if not self._segment_maps:
+            return
+        backend = async_get_room_cleaning_backend(self._config_entry, self.hass)
+        if backend is None:
+            return
+        try:
+            where, live = await backend.where_the_robot_is()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug(
+                "roomba_plus: could not read the robot's floor for the zone selector",
+                exc_info=True,
+            )
+            return
+        on_map = self._map_names.get(where or "")
+        if (on_map, live) != (self._robot_on_map, self._robot_map_is_live):
+            self._robot_on_map, self._robot_map_is_live = on_map, live
+            self.async_write_ha_state()
+
+    @callback
+    def _schedule_segment_reload(self, signature: Any = ...) -> None:
         """Re-read the list, off the coordinator's own callback.
 
         The coordinator calls its listeners synchronously, so the reload
         goes onto the loop as a task rather than blocking the update
         that triggered it. Reading the cloud from inside a coordinator
         callback would hold up every other listener behind it.
+        `signature` is the maps' state the read is for; it counts as
+        read once the read worked.
         """
+        self._reload_running = True
         self._config_entry.async_create_background_task(
             self.hass,
-            self._async_reload_segments(),
+            self._async_reload_segments(signature),
             name=f"roomba_plus_zone_select_reload_{self._blid}",
         )
 
-    async def _async_reload_segments(self) -> None:
+    def _zone_rooms(self) -> dict[str, str]:
+        """{zone name: room name} for the zones this list holds."""
+        known: dict[str, str] = {}
+        for rooms in (
+            getattr(self._config_entry.runtime_data, "prime_zone_rooms", None) or {}
+        ).values():
+            known.update(rooms)
+        return {
+            name: known[name]
+            for name, seg_id in self._segments.items()
+            if _is_zone_segment(seg_id) and name in known
+        }
+
+    async def _async_reload_segments(self, signature: Any = ...) -> None:
         """Reload, then tell Home Assistant only if something changed."""
         before = dict(self._segments)
-        await self._async_load_segments()
-        if self._segments != before:
+        try:
+            read = await self._async_load_segments()
+        finally:
+            self._reload_running = False
+        if read:
+            self._last_full_read = time.monotonic()
+            if signature is not ...:
+                self._map_signature = signature
+        zone_rooms = self._zone_rooms()
+        if self._segments != before or zone_rooms != self._written_zone_rooms:
+            self._written_zone_rooms = zone_rooms
             self.async_write_ha_state()
 
-    async def _async_load_segments(self) -> None:
-        """Read the rooms and zones this robot knows."""
+    async def _async_load_segments(self) -> bool:
+        """Read the rooms and zones this robot knows; True when the list
+        was read."""
         from .room_cleaning import async_get_room_cleaning_backend  # noqa: PLC0415
 
         backend = async_get_room_cleaning_backend(self._config_entry, self.hass)
         if backend is None:
-            return
+            return False
         try:
             segments = await backend.get_segments()
         except Exception:  # noqa: BLE001
@@ -1538,7 +1762,7 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
                 "roomba_plus: could not read segments for the zone selector",
                 exc_info=True,
             )
-            return
+            return False
         self._segments = {segment.name: segment.id for segment in segments}
 
         # WHICH FLOOR EACH ONE IS ON, for the attributes. Best effort:
@@ -1546,6 +1770,7 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
         # entity is actually for.
         try:
             map_names = await backend.map_names()
+            self._map_names = dict(map_names)
             self._segment_maps = {
                 segment.name: map_names.get(_map_of(segment.id), "")
                 for segment in segments
@@ -1566,6 +1791,7 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
             self._segment_maps = {}
             self._robot_on_map = None
             self._robot_map_is_live = False
+        return True
 
     @property
     def options(self) -> list[str]:
@@ -1612,6 +1838,12 @@ class PrimeZoneSelect(IRobotEntity, SelectEntity):
                 name: "zone" if _is_zone_segment(seg_id) else "room"
                 for name, seg_id in self._segments.items()
             }
+        # EACH ZONE'S ROOM (card I20), as on Classic: the card lists a
+        # zone under the room it lies in. From the maps the rooms map has
+        # drawn; a zone in no room is left out.
+        zone_room = self._zone_rooms()
+        if zone_room:
+            attrs["zone_room"] = zone_room
         if not self._segment_maps:
             return attrs
         attrs.update({

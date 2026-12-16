@@ -41,12 +41,13 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 
-from .service_guard import register as register_guarded
+from .service_guard import ONE_ROBOT, register as register_guarded
 from .const import DOMAIN
 from .prime_schedule_switch import (
     _container_lock,
     async_read_schedule_containers,
 )
+from .prime_rest import prime_rest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ _FREQUENCIES = ("WEEKLY", "BI_WEEKLY", "MONTHLY", "ONCE")
 _FREQUENCY = vol.All(cv.string, vol.Upper, vol.In(_FREQUENCIES))
 
 _CREATE_SCHEMA = vol.Schema({
-    vol.Required("entity_id"): cv.entity_id,
+    vol.Required("entity_id"): ONE_ROBOT,
     vol.Optional("name"): cv.string,
     vol.Required("days"): vol.All(cv.ensure_list, [vol.In(_WEEKDAYS)]),
     vol.Required("time"): cv.time,
@@ -75,7 +76,7 @@ _CREATE_SCHEMA = vol.Schema({
 })
 
 _UPDATE_SCHEMA = vol.Schema({
-    vol.Required("entity_id"): cv.entity_id,
+    vol.Required("entity_id"): ONE_ROBOT,
     vol.Optional("name"): cv.string,
     vol.Optional("days"): vol.All(cv.ensure_list, [vol.In(_WEEKDAYS)]),
     vol.Optional("time"): cv.time,
@@ -86,7 +87,7 @@ _UPDATE_SCHEMA = vol.Schema({
 })
 
 _DELETE_SCHEMA = vol.Schema({
-    vol.Required("entity_id"): cv.entity_id,
+    vol.Required("entity_id"): ONE_ROBOT,
 })
 
 
@@ -333,7 +334,7 @@ async def _async_create_from_template(
     options = _reshaped_options(template, call_data, containers, config_entry)
     if not call_data.get("name"):
         options = replace(options, name=default_name)
-    response = await data.prime_robot.create_schedules(data.prime_household_id, [options])
+    response = await prime_rest(data).create_schedules(data.prime_household_id, [options])
     await _refresh(config_entry)
     return response
 
@@ -554,7 +555,7 @@ async def async_update_schedule_from_calendar(
             "deleted in the iRobot app. Reload the integration to catch up.", translation_domain=DOMAIN, translation_key="schedule_gone"
         )
 
-    async with _container_lock(config_entry, container_id):
+    async with _container_lock(config_entry.entry_id, container_id):
         # RE-READ INSIDE THE LOCK. update_schedules() replaces the whole
         # container, so the list written must come from a read nothing
         # could have changed since.
@@ -595,7 +596,7 @@ async def async_update_schedule_from_calendar(
             s for s in dict(containers)[container_id]
             if s.schedule_id != schedule_id
         ]
-        await data.prime_robot.update_schedules(
+        await prime_rest(data).update_schedules(
             data.prime_household_id,
             container_id,
             [*rest, replace(target, options=options)],
@@ -637,11 +638,11 @@ async def async_delete_schedule_by_id(
             for s in schedules if s.schedule_id != schedule_id
         ]
         if remaining:
-            await data.prime_robot.update_schedules(
+            await prime_rest(data).update_schedules(
                 data.prime_household_id, container_id, remaining
             )
         else:
-            await data.prime_robot.delete_schedule(
+            await prime_rest(data).delete_schedule(
                 data.prime_household_id, container_id
             )
     await _refresh(config_entry)
@@ -687,7 +688,7 @@ async def _async_update(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
                 raise ServiceValidationError(
                     f"Schedule {schedule_id} vanished between read and write", translation_domain=DOMAIN, translation_key="schedule_changed_meanwhile", translation_placeholders={"schedule_id": str(schedule_id)}
                 )
-            await data.prime_robot.update_schedules(
+            await prime_rest(data).update_schedules(
                 data.prime_household_id, container_id, updated
             )
             await _refresh(config_entry)
@@ -742,7 +743,7 @@ async def _async_delete(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
         if len(current) == 1:
             # Sole occupant: the per-container DELETE endpoint — the
             # field-proven path (the CLI's create/delete round-trip).
-            await data.prime_robot.delete_schedule(
+            await prime_rest(data).delete_schedule(
                 data.prime_household_id, container_id
             )
         else:
@@ -750,7 +751,7 @@ async def _async_delete(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
             # seen in the field (containers observed 1:1 so far), handled
             # so the first multi-schedule container isn't the first bug.
             remaining = [s for s in current if s.schedule_id != schedule_id]
-            await data.prime_robot.update_schedules(
+            await prime_rest(data).update_schedules(
                 data.prime_household_id, container_id, remaining
             )
     await _refresh(config_entry)

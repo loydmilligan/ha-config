@@ -29,22 +29,16 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM
 
-from . import roomba_reported_state
+from .reported_state import roomba_reported_state
 from .prime_commands import _send_confirmed
 from .prime_favorites import _raw_favorite_is_for
 from .care_guides import guide_id, guide_link
 from .parts_catalog import help_url_for
 from .const import (
-    error_is_stale,
+    CLEANING_MODES_PRIME,
     DOMAIN,
     error_label,
-    has_clean_base,
-    mission_command,
-    mission_command_regions,
-    mission_scope,
     ATTR_BIN_FULL,
-    has_carpet_boost,
-    is_braava,
     ATTR_BIN_PRESENT,
     ATTR_CLEANED_AREA,
     ATTR_CLEANING_TIME,
@@ -59,7 +53,7 @@ from .const import (
     ATTR_TANK_PRESENT,
     BRAAVA_MOP_BEHAVIORS,
     BRAAVA_SPRAY_AMOUNT,
-    CLEANING_PHASES,           # v2.3.0 Step 11 — moved from image.py
+    CLEANING_PHASES,
     FAN_SPEED_AUTOMATIC,
     FAN_SPEED_ECO,
     FAN_SPEED_PERFORMANCE,
@@ -74,6 +68,7 @@ from .const import (
     PHASE_TO_ACTIVITY,
     SQFT_TO_M2,
 )
+from .mission_rules import error_is_stale, mission_command, mission_command_regions, mission_scope
 from .entity import IRobotEntity
 from .models import ConnectionType, MapCapability, RoombaConfigEntry
 from .command_record import record_command
@@ -85,6 +80,15 @@ from .services import (
     _mission_snapshot,
     async_send_watched,
     watch_for_swallowed_command,
+)
+from . import capabilities
+from .capabilities import Offer, RobotCapabilities
+from .commands import classic_mode_start
+from .prime_start_choice import (
+    SIGNAL_SUCTION_PICK,
+    prime_suction_choice,
+    prime_suction_pick_level,
+    set_prime_suction_pick,
 )
 from .room_cleaning import (
     PrimeRoomCleaning,
@@ -146,14 +150,22 @@ async def async_setup_entry(
     # His a30 diagnostics said so and I misread them: `withheld_features`
     # came back EMPTY, meaning the base class considered CLEAN_AREA
     # offered. It did. Nothing asked it.
-    if is_braava(state):
+    if capabilities.of_state(state).is_braava:
         constructor = BraavaJet
-    elif has_carpet_boost(state):
+    elif capabilities.of_state(state).carpet_boost:
         constructor = RoombaVacuumCarpetBoost
     else:
         constructor = RoombaVacuum
 
     async_add_entities([constructor(roomba, blid, config_entry)])
+
+
+def _can_mop(o_mode: object) -> bool:
+    """`cap.oMode` names a mopping mode (4 or 256); unknown counts as yes,
+    so a log line does not call a mopping robot a vacuum."""
+    if not isinstance(o_mode, int) or isinstance(o_mode, bool):
+        return True
+    return bool(o_mode & (4 | 256))
 
 
 class IRobotVacuum(IRobotEntity, StateVacuumEntity):
@@ -279,6 +291,18 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
                 self.async_on_remove(
                     sc.async_add_listener(self._handle_prime_coordinator_update)
                 )
+            # A suction level picked on the select shows as the fan
+            # speed at once (4.8-13).
+            if getattr(self, "_prime_robot", None) is not None:
+                from homeassistant.helpers.dispatcher import (  # noqa: PLC0415
+                    async_dispatcher_connect,
+                )
+
+                self.async_on_remove(async_dispatcher_connect(
+                    self.hass,
+                    SIGNAL_SUCTION_PICK.format(self._config_entry.runtime_data.blid),
+                    self.async_write_ha_state,
+                ))
 
     # ── Feature flags ────────────────────────────────────────────────────────
 
@@ -306,56 +330,37 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
         # generation that has the richest settings.
         #
         # The mode has no equivalent vacuum feature and stays a select.
-        if self._config_entry is not None and getattr(
-            self._config_entry.runtime_data, "prime_robot", None
-        ) is not None:
+        caps = self._capabilities()
+        if caps is not None and caps.is_prime:
             flags |= VacuumEntityFeature.FAN_SPEED
-        # ASKS THE BACKEND (this session), not map_capability.
-        #
-        # The service can clean rooms on Prime robots now, but this
-        # property still said it could not -- so the capability worked
-        # while the UI never offered it. Advertising and doing must
-        # agree; a feature reachable only by hand-writing a service call
-        # is barely a feature.
-        #
-        # is_mop stays: a Braava targets rooms through padWetness rather
-        # than region segments, which is a device difference rather than
-        # a generation one.
-        if (
-            self._config_entry is not None
-            and async_get_room_cleaning_backend(self._config_entry) is not None
-            # is_braava, NOT is_mop -- the fourteenth site of the same
-            # mistake, and the one that cost a user their room cleaning.
-            #
-            # `is_mop()` answers "can it mop" by looking for
-            # `detectedPad`. A Combo has a pad AND brushes AND stable
-            # region ids, so this excluded it as though it were a
-            # Braava: @connormxy's j7+ Combo advertised no CLEAN_AREA,
-            # Home Assistant filtered the entity out of its own picker,
-            # and he reinstalled three integrations looking for the
-            # cause.
-            #
-            # The intent was always "a Braava targets rooms through
-            # padWetness rather than region segments". That is a
-            # statement about Braavas, and `is_mop`'s own docstring says
-            # so: use is_braava() for anything about vacuum hardware.
-            and not is_braava(self.vacuum_state)
-            and hasattr(VacuumEntityFeature, "CLEAN_AREA")  # HA 2026.3+ only; silently absent on older
-        ):
+        # ONE COPY OF THE CONDITIONS (4.7-4): capabilities.clean_area_offer,
+        # which withheld_features and _log_clean_area_absent read too. It
+        # asks the room cleaning backend (rooms the robot can be sent to)
+        # and is_braava, not is_mop: a Combo has a pad AND region ids, and
+        # @connormxy's j7+ Combo lost room cleaning to that mix-up.
+        # The hasattr is the offer's own first condition, repeated for the
+        # type checker: CLEAN_AREA is absent before Home Assistant 2026.3.
+        if self.clean_area_offer().offered and hasattr(VacuumEntityFeature, "CLEAN_AREA"):
             flags |= VacuumEntityFeature.CLEAN_AREA
         else:
-            # SAY WHY IT IS ABSENT, ONCE.
-            #
-            # @connormxy uninstalled three integrations to find out that
-            # room cleaning was withheld -- there was no message, no log
-            # line, nothing to search for. Home Assistant simply filtered
-            # his robot out of its own service picker.
-            #
-            # A capability that silently fails to appear is a poor way to
-            # say "excluded". This does not fix the exclusion; it makes
-            # the exclusion findable.
             self._log_clean_area_absent()
         return flags
+
+    def _capabilities(self) -> RobotCapabilities | None:
+        if self._config_entry is None:
+            return None
+        return capabilities.of(self._config_entry, self.vacuum_state)
+
+    def clean_area_offer(self) -> Offer:
+        """`vacuum.clean_area`: offered, or why not (capabilities.py)."""
+        caps = self._capabilities()
+        if caps is None:
+            return Offer(False, "no_room_data")
+        return capabilities.clean_area_offer(
+            caps, self.vacuum_state,
+            room_list=async_get_room_cleaning_backend(self._config_entry) is not None,
+            home_assistant_has_it=hasattr(VacuumEntityFeature, "CLEAN_AREA"),
+        )
 
     # ── Activity ──────────────────────────────────────────────────────────
 
@@ -586,7 +591,9 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
         try:
             activity = PHASE_TO_ACTIVITY[phase]
         except KeyError:
-            _LOGGER.warning("Unknown Roomba phase: %r — reporting ERROR", phase)
+            _LOGGER.warning(
+                "%s: unknown Roomba phase %r, reporting ERROR", self._config_entry.title, phase
+            )
             return VacuumActivity.ERROR
 
         # If a cycle is active but we appear idle/docked, we are actually paused
@@ -685,7 +692,7 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
                 self.vacuum.error_code,
                 prime=False,
                 sku=state.get("sku"),
-                clean_base=has_clean_base(state),
+                clean_base=capabilities.of_state(state).has_clean_base,
                 robot_name=self._config_entry.title,
             ) or self.vacuum.error_message
             attrs[ATTR_ERROR_CODE] = self.vacuum.error_code
@@ -1093,9 +1100,11 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
                     return
                 # SAY WHY THE MODE STAYED BEHIND (4.4.3): a bare start in
                 # a mopping mode looks exactly like the bug it replaced.
+                # A robot that only vacuums has no mode, only a level.
                 _LOGGER.info(
-                    "Roomba+: started without the cleaning mode (%s): %s",
-                    mode,
+                    "Roomba+: started without the %s: %s",
+                    "suction level picked" if not _can_mop(self._robot_o_mode())
+                    else f"cleaning mode ({mode})",
                     "a mission is open, so it is resumed" if not idle
                     else "the rooms of the robot's map are not known",
                 )
@@ -1106,7 +1115,7 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
             return
         # THE CLASSIC APP'S WHOLE-HOME START (7.18.0, APK_MODUS_RECHERCHE
         # F5): the mode in `params` at the top, no map, no rooms.
-        payload = {"params": {"operatingMode": mode}}
+        payload = classic_mode_start(mode)
         await self.vacuum.send_command("start", payload)
         record_command(self._config_entry, "start (mode)", payload)
 
@@ -1145,7 +1154,19 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
         Classic: only 2, 4 and 6 -- the Classic app knows no 512.
         """
         o_mode = self._robot_o_mode()
-        if not isinstance(o_mode, int) or isinstance(o_mode, bool) or not o_mode & (4 | 256):
+        if not isinstance(o_mode, int) or isinstance(o_mode, bool):
+            return None
+        if not o_mode & (4 | 256):
+            # A ROBOT THAT ONLY VACUUMS, WITH A SUCTION LEVEL PICKED IN
+            # HOME ASSISTANT (4.8-13): the level goes with a region
+            # start, so the whole home is started in vacuum. Without a
+            # pick -- the last start's level is shown, not sent -- the
+            # bare start as always (review before 4.8.0, F1).
+            if (
+                self._connection_type is ConnectionType.CLOUD_ONLY
+                and prime_suction_pick_level(self._config_entry) is not None
+            ):
+                return CLEANING_MODES_PRIME["vacuum"]
             return None
         mode = _selected_cleaning_mode(self._config_entry)
         if mode is None:
@@ -1338,33 +1359,25 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
 
     @property
     def fan_speed(self) -> str | None:
-        """The robot's current suction level, from rw-settings.
-
-        None while the shadow has not arrived -- an unknown level should
-        read as unknown rather than defaulting to one the robot may not
-        be using.
+        """The suction level as the suction select shows it (4.8-13):
+        the pick since the robot's last start, which the next start
+        carries, else that start's level. None while neither is known.
         """
-        if self._prime_robot is None:
+        if self._prime_robot is None or self._config_entry is None:
             return None
-        if self._config_entry is None:
-            return None
-        coordinator = getattr(
-            self._config_entry.runtime_data, "prime_status_coordinator", None
-        )
-        shadows = getattr(coordinator, "data", None)
-        settings = shadows.get("rw-settings") if isinstance(shadows, dict) else None
-        level = settings.get("suctionLevel") if isinstance(settings, dict) else None
+        level = prime_suction_choice(self._config_entry)
         for name, value in self.PRIME_SUCTION.items():
             if level == value:
                 return name
         return None
 
     async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
-        """Writes the suction level the card selected.
+        """Picks the suction level the next start carries, as the
+        suction select does: the two cannot disagree.
 
-        The same `rw-settings` write the suction select already uses, so
-        the card and the select cannot disagree -- both read and write
-        the one value the robot holds.
+        NOT WRITTEN TO THE ROBOT (4.8-13, #279). This wrote
+        `rw-settings.suctionLevel`, which the iRobot app never writes,
+        and a lowered level came back one step higher.
         """
         if self._prime_robot is None:
             return
@@ -1373,7 +1386,13 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
             raise ServiceValidationError(
                 f"{fan_speed} is not one of this robot's suction levels", translation_domain=DOMAIN, translation_key="not_a_suction_level", translation_placeholders={"fan_speed": str(fan_speed)}
             )
-        await self._prime_robot.set_setting("suctionLevel", value)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "roomba_plus: fan speed: suction level %d (%s) picked for the next start, was %s",
+                value, fan_speed, self.fan_speed,
+            )
+        set_prime_suction_pick(getattr(self, "hass", None), self._config_entry, value)
+        self.async_write_ha_state()
 
     def _log_clean_area_absent(self) -> None:
         """Explains a withheld CLEAN_AREA, at most once per entity.
@@ -1387,20 +1406,16 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
             return
         self._clean_area_explained = True
 
-        if not hasattr(VacuumEntityFeature, "CLEAN_AREA"):
-            return  # Home Assistant older than 2026.3; nothing to explain
-        if is_braava(self.vacuum_state):
-            return  # a Braava targets rooms by pad wetness, by design
+        reason = self.clean_area_offer().reason
+        if reason in (None, "home_assistant_too_old", "braava"):
+            return  # nothing to explain, or withheld by design
 
         # ONLY A ROBOT THAT COULD CLEAN ROOMS IS WARNED ABOUT (4.2.15).
         # A 900-series or 600-series robot keeps no map between missions
         # and cannot be sent to a room at all. The warning told the owner
         # of a 980 at every start that credentials or smart zones would
-        # make rooms available; neither can. Whether the robot can is
-        # what its capability block says (keeps_no_persistent_map).
-        from .room_cleaning import keeps_no_persistent_map  # noqa: PLC0415
-
-        if keeps_no_persistent_map(self.vacuum_state):
+        # make rooms available; neither can.
+        if reason == "no_persistent_map":
             _LOGGER.debug(
                 "roomba_plus: room cleaning is not offered for %s: the robot "
                 "keeps no persistent map, so it cannot clean single rooms",
@@ -1831,45 +1846,26 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
     def _build_region_command(self, params: dict[str, Any]) -> dict[str, Any]:
         """Build the region-cleaning payload for send_command.
 
-        Resolves pmap_id and user_pmapv_id. user_pmapv_id is always
-        resolved afresh, overriding any supplied value, so it is never stale
-        after a map retrain. Falls back to the first pmap in state if pmap_id
-        is absent.
-
-        4.2.13: resolved like every other room command
-        (resolve_user_pmapv_id), cloud first. This path read the robot's
-        own `pmaps` instead, which carries the uncommitted version and
-        makes the robot refuse with error 224 (#183).
+        The caller's map, else the first map the robot lists. The map's
+        version as for every saved command (room_cleaning.
+        refresh_command_version): the fresh one, else the caller's, else
+        none -- never the robot's own `pmaps` entry, the uncommitted
+        version behind error 224 (#183). No map at all is refused, like a
+        room clean whose map is unknown: a region list without one would
+        start a whole-house clean (4.7.0b4; it went out as `null`).
         """
-        from .room_cleaning import cloud_data_of, resolve_user_pmapv_id  # noqa: PLC0415
+        from .room_cleaning import refresh_command_version  # noqa: PLC0415
 
         pmap_id: str | None = params.get("pmap_id")
-        user_pmapv_id: str | None = params.get("user_pmapv_id")
-
         pmaps: list[dict[str, Any]] = self.vacuum_state.get("pmaps", [])
-
         if not pmap_id and pmaps:
-            first_pmap = pmaps[0]
-            pmap_id = next(iter(first_pmap), None)
-
-        # Always resolve user_pmapv_id afresh — override any supplied value.
-        if pmap_id:
-            fresh = resolve_user_pmapv_id(
-                self.vacuum_state, cloud_data_of(self._config_entry), pmap_id
+            pmap_id = next(iter(pmaps[0]), None)
+        if not pmap_id:
+            raise ServiceValidationError(
+                "The map for these regions is not known, so the command "
+                "would start a whole-house clean. Name a pmap_id.",
+                translation_domain=DOMAIN, translation_key="room_map_unknown",
             )
-            if fresh:
-                user_pmapv_id = fresh
-            else:
-                _LOGGER.warning(
-                    "_build_region_command: no version for pmap %s in the cloud "
-                    "or live state — "
-                    "map may have been retrained",
-                    pmap_id,
-                )
-                # Fall back to whatever was supplied (may be stale)
-                if not user_pmapv_id and pmaps:
-                    first_pmap = pmaps[0]
-                    user_pmapv_id = first_pmap.get(pmap_id)
 
         regions = params.get("regions", [])
         normalised_regions = []
@@ -1879,12 +1875,17 @@ class IRobotVacuum(IRobotEntity, StateVacuumEntity):
             elif str(region).isdigit():
                 normalised_regions.append({"region_id": str(region), "type": "rid"})
 
-        return {
+        command: dict[str, Any] = {
             "ordered": 1,
             "pmap_id": pmap_id,
-            "user_pmapv_id": user_pmapv_id,
             "regions": normalised_regions,
         }
+        if params.get("user_pmapv_id"):
+            command["user_pmapv_id"] = params["user_pmapv_id"]
+        refresh_command_version(
+            command, self.vacuum_state, self._config_entry, "send_command"
+        )
+        return command
 
     # ── CLEAN_AREA (F-I15, HA 2026.3) ───────────────────────────────────────
 

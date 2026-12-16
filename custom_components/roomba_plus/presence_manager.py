@@ -21,14 +21,18 @@ https://github.com/tonylofgren/aurora-smart-home
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 try:
@@ -47,12 +51,15 @@ from .const import (
     CONF_CLEAN_DELAY_MIN,
     CONF_PRESENCE_ENTITIES,
     CONF_PRESENCE_MODE,
+    CONF_PRESENCE_SCHEDULING_ENABLED,
     DEFAULT_AWAY_DELAY_MIN,
     DEFAULT_CLEAN_DELAY_MIN,
     DEFAULT_PRESENCE_MODE,
     EVENT_ALL_AWAY,
     EVENT_PERSON_DETECTED_DURING_CLEAN,
 )
+from .robot_log import robot_logger
+from .prime_rest import prime_rest
 
 if TYPE_CHECKING:
     from .models import RoombaConfigEntry
@@ -86,6 +93,12 @@ class SchedulesUnavailable(Exception):
 #: is tried again (PR #208 by @mdarocha for Classic, 4.3.6 for Prime).
 _UNREACHABLE: Final = (RoombaConnectionError, CloudError, SchedulesUnavailable)
 
+#: What this manager switched off, kept across restarts (4.8.2). In memory
+#: only, a restart during a pause lost which Prime schedules were ours,
+#: and nothing ever switched them back on.
+STORAGE_KEY: Final = "roomba_plus_presence_{entry_id}"
+STORAGE_VERSION: Final = 1
+
 
 def _event_dt(item: datetime | tuple[datetime, bool]) -> datetime:
     """Return the datetime from a _clean_events entry.
@@ -97,6 +110,32 @@ def _event_dt(item: datetime | tuple[datetime, bool]) -> datetime:
     # Both stored shapes yield a datetime -- v2.5.0 wrote one
     # directly, v2.6.0 writes `(datetime, was_all_away)`.
     return item[0] if isinstance(item, tuple) else item
+
+
+def _schedules_of_this_robot(schedules: list[Any], blid: Any) -> set[int] | None:
+    """The schedules this robot's manager may switch (by `id()`), or None
+    for all.
+
+    A household's schedules belong to its robots by `robot_id` (4.8.3,
+    review P3): robot A's presence paused robot B's too. Once one carries
+    this robot's id, or schedules carry two robots' ids, the ids compare
+    and other robots' are left alone; a schedule without one is the
+    household's. With one robot's id that is not this robot's, they may
+    not compare (a household of one robot), and every schedule is taken.
+    """
+    def asset(schedule: Any) -> str | None:
+        value = getattr(getattr(schedule, "options", None), "asset_id", None)
+        return value.casefold() if isinstance(value, str) and value else None
+
+    own = str(blid).casefold() if blid else None
+    assets = {a for a in map(asset, schedules) if a}
+    if own is not None and own in assets:
+        return {id(s) for s in schedules if asset(s) in (None, own)}
+    if len(assets) > 1:
+        # SEVERAL ROBOTS, NONE OF THEM THIS ONE: the ids compare, and this
+        # robot has no schedule of its own; only the household's are taken.
+        return {id(s) for s in schedules if asset(s) is None}
+    return None
 
 
 class PresenceManager:
@@ -118,6 +157,8 @@ class PresenceManager:
         #: which a Prime robot could not reach without it -- the first
         #: pause or resume raised AttributeError (found by @mdarocha).
         self._paused_schedule_ids: set[str] = set()
+        #: Set by `async_load`; a manager never loaded keeps nothing.
+        self._store: Store[dict[str, Any]] | None = None
         #: The next attempt after the robot could not be reached, and
         #: how many have failed in a row (4.3.6).
         self._cancel_retry_timer: Callable[[], None] | None = None
@@ -135,6 +176,76 @@ class PresenceManager:
 
     # ── Setup ─────────────────────────────────────────────────────────────────
 
+    async def async_load(self) -> None:
+        """Restore what this manager had paused before a restart.
+
+        Called before `start`. A file that cannot be read starts empty,
+        as before 4.8.2.
+        """
+        self._store = Store(
+            self._hass, STORAGE_VERSION,
+            STORAGE_KEY.format(entry_id=self._entry.entry_id),
+        )
+        try:
+            stored = await self._store.async_load()
+        except (HomeAssistantError, OSError, ValueError):
+            _LOGGER.warning("PresenceManager: stored pause state unreadable", exc_info=True)
+            return
+        if not isinstance(stored, dict):
+            return
+        ids = stored.get("paused_schedule_ids")
+        if isinstance(ids, list):
+            self._paused_schedule_ids = {str(i) for i in ids}
+        self._did_unfreeze = stored.get("did_unfreeze") is True
+        self._managed_hold = stored.get("managed_hold") is True
+
+    async def _async_save(self) -> None:
+        """Keep the pause state for the next start."""
+        if self._store is None:
+            return
+        try:
+            await self._store.async_save({
+                "paused_schedule_ids": sorted(self._paused_schedule_ids),
+                "did_unfreeze": self._did_unfreeze,
+                "managed_hold": self._managed_hold,
+            })
+        except (HomeAssistantError, OSError):
+            _LOGGER.warning("PresenceManager: pause state not stored", exc_info=True)
+
+    @property
+    def will_resume(self) -> bool:
+        """Whether this manager runs and resumes what it paused itself:
+        switched on, with people to watch, in *Unfreeze when all away*."""
+        options = self._entry.options
+        return bool(
+            options.get(CONF_PRESENCE_SCHEDULING_ENABLED)
+            and options.get(CONF_PRESENCE_ENTITIES)
+            and options.get(CONF_PRESENCE_MODE, DEFAULT_PRESENCE_MODE) == "away_only"
+        )
+
+    @property
+    def holds_paused_schedules(self) -> bool:
+        """Whether Prime schedules this manager switched off are still off."""
+        return bool(self._paused_schedule_ids)
+
+    async def async_release(self) -> None:
+        """Switch back on what this manager paused, and forget it.
+
+        For a Prime entry whose presence scheduling was switched off
+        during a pause: nothing else would ever switch those schedules
+        back on. A failure leaves them for the next start.
+        """
+        try:
+            await self._set_schedules_paused(False)
+        except _UNREACHABLE as err:
+            _LOGGER.warning(
+                "PresenceManager: schedules it paused not switched back on yet: %s", err
+            )
+            return
+        self._managed_hold = False
+        self._did_unfreeze = False
+        await self._async_save()
+
     def start(self) -> None:
         """Register state listeners and evaluate presence immediately.
 
@@ -143,7 +254,7 @@ class PresenceManager:
         """
         person_ids: list[str] = self._entry.options.get(CONF_PRESENCE_ENTITIES, [])
         if not person_ids:
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._entry).warning(
                 "PresenceManager: no presence entities configured — inactive"
             )
             return
@@ -264,12 +375,39 @@ class PresenceManager:
         """Everyone has been away long enough: resume or ask."""
         mode = self._entry.options.get(CONF_PRESENCE_MODE, DEFAULT_PRESENCE_MODE)
         if mode == "away_only":
-            await self._set_schedules_paused(False)
-            self._managed_hold = False
-            self._did_unfreeze = True  # remember we performed the unfreeze
+            # NOT CUT OFF BY AN ARRIVAL (4.8.3, review P7). An arrival
+            # cancels the away task; cancelled mid-write, the cloud had
+            # resumed the schedules and the manager had not noted it, so
+            # nothing paused them again while someone was home.
+            await asyncio.shield(self._resume())
         else:
             # always_ask: fire event and let user automation handle it
-            self._hass.bus.async_fire(EVENT_ALL_AWAY, {})
+            self._hass.bus.async_fire(EVENT_ALL_AWAY, self._robot())
+
+    async def _resume(self) -> None:
+        """Resume, note it, and pause again if someone came home meanwhile.
+
+        Runs shielded: it catches what it expects itself, since a caller
+        that was cancelled no longer hears of it.
+        """
+        try:
+            await self._set_schedules_paused(False)
+        except _UNREACHABLE as err:
+            self._robot_unreachable("schedules not resumed", err)
+            return
+        self._managed_hold = False
+        self._did_unfreeze = True  # remember we performed the unfreeze
+        await self._async_save()
+        if self._all_away() is False:
+            try:
+                await self._handle_someone_home()
+            except _UNREACHABLE as err:
+                self._robot_unreachable("schedule change skipped", err)
+
+    def _robot(self) -> dict[str, Any]:
+        """Which robot an event is about (4.6.13). Each robot has its own
+        manager, so with two robots these events came twice, alike."""
+        return {"entry_id": self._entry.entry_id, "name": getattr(self._entry, "title", None)}
 
     # ── An unreachable robot (4.3.6) ──────────────────────────────────────────
 
@@ -387,6 +525,7 @@ class PresenceManager:
                 await self._set_schedules_paused(True)
                 self._managed_hold = True
                 self._did_unfreeze = False
+                await self._async_save()
             return
 
         state = data.roomba.master_state.get("state", {}).get("reported", {})
@@ -404,11 +543,12 @@ class PresenceManager:
             await self._set_schedules_paused(True)
             self._managed_hold = True
             self._did_unfreeze = False
+            await self._async_save()
 
             # Fire event if a clean is actively running
             phase = (state.get("cleanMissionStatus") or {}).get("phase", "")
             if phase in _ACTIVE_CLEANING_PHASES:
-                self._hass.bus.async_fire(EVENT_PERSON_DETECTED_DURING_CLEAN, {})
+                self._hass.bus.async_fire(EVENT_PERSON_DETECTED_DURING_CLEAN, self._robot())
 
     async def _set_schedules_paused(self, paused: bool) -> None:
         """Pauses or resumes the robot's schedules, either generation.
@@ -441,6 +581,7 @@ class PresenceManager:
         # LATE ON PURPOSE: prime_schedule_switch imports back into the
         # presence chain, so a module-level import here is a real cycle.
         from .prime_schedule_switch import (  # noqa: PLC0415
+            _container_lock,
             async_read_schedule_containers,
         )
 
@@ -454,41 +595,99 @@ class PresenceManager:
             self._robot_reached()
             return
 
-        # ONLY SCHEDULES WE PAUSED GET RESUMED. Turning everything back
-        # on would enable a schedule the user had deliberately switched
-        # off before leaving -- the robot would then run on a day they
-        # had opted out of, and nothing in Home Assistant would explain
-        # why.
-        for container_id, schedules in containers:
-            changed = False
-            # FORGOTTEN ONLY ONCE WRITTEN: a resume that fails must leave
-            # the ids for the next attempt, or those schedules stay off.
-            resumed: set[str] = set()
-            for schedule in schedules or []:
-                options = getattr(schedule, "options", None)
-                if options is None or getattr(options, "deleted", None):
-                    continue
-                sid = getattr(schedule, "schedule_id", None)
-                if paused:
-                    if getattr(options, "enabled", None) is not True:
-                        continue
-                    if sid is not None:
-                        self._paused_schedule_ids.add(sid)
-                    options.enabled = False
-                    changed = True
-                elif sid in self._paused_schedule_ids:
-                    options.enabled = True
-                    resumed.add(sid)
-                    changed = True
-            if changed:
-                assert data.prime_robot is not None  # noqa: S101 - branched above
-                await data.prime_robot.update_schedules(
-                    # `prime_household_id` is Optional; the API needs a
-                    # string. No household means no schedules to pause.
-                    data.prime_household_id or "", container_id, schedules
+        # UNDER THE CONTAINER LOCKS, READ AGAIN (review 4.9.0b1, S13): the
+        # switches, the calendar and the schedule actions write these
+        # containers too, and a write from the read above could undo
+        # theirs. Taken in one order, so no writer waits on another in
+        # a circle.
+        locked = sorted({cid for cid, _ in containers})
+        async with contextlib.AsyncExitStack() as locks:
+            for container_id in locked:
+                await locks.enter_async_context(
+                    _container_lock(self._entry.entry_id, container_id)
                 )
-                self._paused_schedule_ids -= resumed
+            containers = await async_read_schedule_containers(self._entry)
+            if containers is None:
+                raise SchedulesUnavailable("the schedules could not be read")
+            if not {cid for cid, _ in containers} <= set(locked):
+                # A container made between the two reads (4.8.3, review
+                # P11): written without its lock it could undo a change.
+                # The next attempt takes its lock too.
+                raise SchedulesUnavailable("the schedules changed while being read")
+            mine = _schedules_of_this_robot(
+                [s for _cid, items in containers for s in items or []],
+                getattr(data, "blid", None),
+            )
+            for container_id, schedules in containers:
+                await self._pause_container(
+                    data, container_id, schedules or [], paused, mine
+                )
+            if not paused:
+                # A SCHEDULE DELETED DURING THE PAUSE (4.8.3, review P5)
+                # is not there to switch back on; kept, it stayed
+                # "paused" for good.
+                present = {
+                    s.schedule_id for _cid, items in containers for s in items or []
+                    if getattr(getattr(s, "options", None), "deleted", None) is not True
+                }
+                if self._paused_schedule_ids - present:
+                    self._paused_schedule_ids &= present
+                    await self._async_save()
         self._robot_reached()
+
+    async def _pause_container(
+        self, data: Any, container_id: str, schedules: list[Any], paused: bool,
+        mine: set[int] | None = None,
+    ) -> None:
+        """One container with its schedules switched off or back on.
+
+        ONLY SCHEDULES WE PAUSED GET RESUMED. Turning everything back on
+        would enable a schedule the user had deliberately switched off
+        before leaving -- the robot would then run on a day they had
+        opted out of, and nothing in Home Assistant would explain why.
+
+        NEW SCHEDULES, NOT CHANGED ONES (review 4.9.0b1): the library's
+        schedules are frozen, and setting `enabled` on one raised, so a
+        Prime robot's schedules were never paused.
+        """
+        written: list[Any] = []
+        stopped: set[str] = set()
+        resumed: set[str] = set()
+        for schedule in schedules:
+            options = getattr(schedule, "options", None)
+            sid = getattr(schedule, "schedule_id", None)
+            if (
+                options is None or getattr(options, "deleted", None)
+                # QUIET HOURS ARE NO CLEANING (4.8.3, review P2): they
+                # carry an end, as the switches and the sensor know.
+                or getattr(options, "end", None) is not None
+                or getattr(options, "end_commands", None)
+                # ANOTHER ROBOT'S SCHEDULE (review P3) is its own
+                # manager's, if it has one.
+                or (mine is not None and id(schedule) not in mine)
+            ):
+                written.append(schedule)
+            elif paused and getattr(options, "enabled", None) is True:
+                written.append(replace(schedule, options=replace(options, enabled=False)))
+                if sid is not None:
+                    stopped.add(sid)
+            elif not paused and sid in self._paused_schedule_ids:
+                written.append(replace(schedule, options=replace(options, enabled=True)))
+                resumed.add(sid)
+            else:
+                written.append(schedule)
+        if not (stopped or resumed):
+            return
+        await prime_rest(data).update_schedules(
+            # `prime_household_id` is Optional; the API needs a string.
+            # No household means no schedules to pause.
+            data.prime_household_id or "", container_id, written
+        )
+        # FORGOTTEN ONLY ONCE WRITTEN: a resume that fails must leave the
+        # ids for the next attempt, or those schedules stay off.
+        self._paused_schedule_ids |= stopped
+        self._paused_schedule_ids -= resumed
+        await self._async_save()
 
     async def _set_sched_hold(self, value: bool) -> None:
         """Write schedHold preference to the robot.
@@ -542,7 +741,7 @@ class PresenceManager:
         # The real test is whether a due entry fires.
         state = roomba.master_state.get("state", {}).get("reported", {})
         if "schedHold" not in state:
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._entry).warning(
                 "PresenceManager: schedHold not in robot state — cannot write"
             )
             return

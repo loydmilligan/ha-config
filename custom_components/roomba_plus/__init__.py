@@ -63,7 +63,7 @@ from .callbacks import (
 )
 from .room_cleaning import region_names_across_maps
 from .prime_room_map import async_restore_prime_room_names
-from .room_times import learn_via, robot_default_mode
+from .room_times import learn_into, robot_default_mode
 from .const import (
     CARE_ENTITY_KEYS,
     CONF_CARE_REMINDERS,
@@ -86,6 +86,9 @@ from .const import (
     CONF_IROBOT_PASSWORD,
     CONF_IROBOT_USERNAME,
     CONF_LIVE_POSITION_REQUESTS,
+    CONF_OBSTACLE_REVIEW,
+    CONF_CORRELATION_ENTITIES,
+    DEFAULT_OBSTACLE_REVIEW,
     CONF_MAP_ENABLED,
     CONF_MAP_ROTATION,
     CONF_MAP_SCALE,
@@ -109,14 +112,13 @@ from .const import (
     ROOMBA_SESSION,
     get_robot_profile,
     maintenance_profile_hours,
-    has_pose,
-    has_smart_map,
 )
 from .api_views import DailyDigestView, MaintenanceView, MissionHistoryView, HouseholdSummaryView, MissionHistoryImportView, ExplainMissionView, MissionPathView, MissionMapJsonView, MissionMapPngView
 from .naming_map import NamingMapView
 from .parts_catalog import async_load_into as _load_parts_catalogue
 from .grid_store import GridStore
 from .room_seg_store import RoomSegStore
+from .obstacle_review import ObstacleReviewChecker, enabled as obstacle_review_enabled
 from .mission_store import MissionStore
 from .mission_result import async_setup_mission_result, note_last_error
 from .pause_timeout import async_setup_pause_timeout
@@ -128,6 +130,7 @@ from .cloud_coordinator import IrobotCloudCoordinator
 from .blocking_manager import BlockingManager
 from .dirt_threshold_manager import DirtThresholdManager
 from .prime_favorites import async_favorites_attribute
+from .prime_rest import PrimeRest, prime_rest
 from .outline_store import OutlineStore
 from .mission_trajectory_store import MissionTrajectoryStore
 from .freeze_snapshot_store import FreezeSnapshotStore
@@ -160,8 +163,10 @@ from .prime_coordinator import (
     PrimeStatusCoordinator,
     note_prime_firmware,
 )
-from . import cloud_errors
+from . import capabilities, cloud_errors, mission_recorder, mqtt_session
+from .reported_state import roomba_reported_state  # re-exported, see the module
 from .cloud_account import async_acquire, async_release
+from .robot_log import robot_logger
 
 from roombapy_prime import (
     AuthCredentialsError,
@@ -313,6 +318,7 @@ class _SetupContext:
     map_capability: MapCapability = dataclasses.field(
         default_factory=lambda: MapCapability.NONE
     )
+    capabilities: capabilities.RobotCapabilities | None = None
     renderer: MapRenderer | None = None
     geometry_store: GeometryStore | None = None
     grid_store: GridStore | None = None
@@ -411,6 +417,9 @@ async def _phase_connect(ctx: _SetupContext) -> bool:
     # every fresh start. Warming the cache in the executor first leaves
     # the constructor with nothing left to read.
     await hass.async_add_executor_job(_warm_tls_context)
+    # A connect attempt that does not complete must not keep holding the
+    # robot's one local connection (#265); see `mqtt_session`.
+    mqtt_session.ensure_installed()
 
     # Constructed directly after that: roombapy 2.x dropped
     # `RoombaFactory`, and with the context cached this is pure
@@ -480,37 +489,22 @@ async def _phase_spatial(ctx: _SetupContext) -> None:
     config_entry = ctx.config_entry
     state = ctx.state
 
-    map_capability = MapCapability.NONE
     renderer: MapRenderer | None = None
     geometry_store: GeometryStore | None = None
 
     map_enabled = config_entry.options.get(CONF_MAP_ENABLED, DEFAULT_MAP_ENABLED)
+    # ONE PLACE DECIDES (4.7-4): the tier comes from capabilities.compute,
+    # with the rule this phase applied until 4.7 -- persistent maps make
+    # it SMART, a pose claim alone EPHEMERAL (v3.4.1: either signal enters,
+    # @mdarocha's i3+ has pmaps and no cap.pose), the map option off NONE.
+    ctx.capabilities = capabilities.compute(
+        ConnectionType.LOCAL_PUSH, state,
+        cloud=bool(config_entry.data.get(CONF_IROBOT_USERNAME)),
+    )
+    map_capability = capabilities.local_map_tier(ctx.capabilities, map_enabled=map_enabled)
 
-    # v3.4.1 MAP-CAP-NO-POSE: previously gated on has_pose(state) alone,
-    # which requires cap.pose >= 1. Field-confirmed (mdarocha, i3+,
-    # "daredevil" firmware): a robot can have real persistent maps
-    # (smart_map.pmap_ids populated, has_smart_map(state) True) while its
-    # `cap` object has no "pose" key at all — has_pose(state) then
-    # returns False via the dict.get(..., 0) default, and map_capability
-    # stayed NONE regardless of pmaps. This silently skipped
-    # has_smart_map entirely (never even checked), which in turn skipped
-    # cloud_coordinator creation (gated on map_capability != NONE,
-    # further down this function) even with valid cloud credentials
-    # configured — no map, and total_cleaned_area fell back to the
-    # known-unreliable bbrun.sqft (see that sensor's own docstring)
-    # instead of the cloud-backed MissionArchive.cumulative_sqft it's
-    # supposed to prefer, since nothing was feeding the archive either.
-    # Fixed by entering this block on EITHER signal — has_smart_map is
-    # checked first and takes priority when both are present, unchanged
-    # from before; has_pose alone still yields EPHEMERAL exactly as
-    # before for 900-series robots with no persistent maps.
-    if (has_pose(state) or has_smart_map(state)) and map_enabled:
-        if has_smart_map(state):
-            map_capability = MapCapability.SMART
-            _LOGGER.debug("Roomba+ map: SMART (persistent pmaps detected)")
-        else:
-            map_capability = MapCapability.EPHEMERAL
-            _LOGGER.debug("Roomba+ map: EPHEMERAL (900-series pose, no pmaps)")
+    if map_capability != MapCapability.NONE:
+        _LOGGER.debug("Roomba+ map: %s", map_capability.value.upper())
 
         if map_capability in (MapCapability.EPHEMERAL, MapCapability.SMART):
             geometry_store = GeometryStore()
@@ -809,6 +803,7 @@ async def _phase_data(ctx: _SetupContext) -> None:
     presence_manager: PresenceManager | None = None
     if config_entry.options.get(CONF_PRESENCE_SCHEDULING_ENABLED):
         presence_manager = PresenceManager(hass, config_entry)
+        await presence_manager.async_load()
         _LOGGER.debug("Roomba+ presence manager active")
 
     ctx.maintenance_store = maintenance_store
@@ -955,7 +950,7 @@ async def _phase_cloud(ctx: _SetupContext) -> None:
                         hass, config_entry.entry_id
                     )
         except exceptions.ConfigEntryAuthFailed:
-            _LOGGER.warning(
+            robot_logger(_LOGGER, config_entry).warning(
                 "Roomba+ cloud: authentication failed for %s — "
                 "check iRobot credentials in integration options",
                 config_entry.data[CONF_BLID],
@@ -1053,10 +1048,9 @@ async def _phase_cloud(ctx: _SetupContext) -> None:
     # ROOM TIMES FROM THE CLOUD'S ROOM EVENTS (4.2.15), for the history
     # already stored -- the next cloud refresh may be a mission away.
     if cloud_coordinator is not None and ctx.mission_store is not None:
-        _learned, _added = learn_via(
+        _learned, _added = learn_into(
             ctx.mission_store,
-            robot_profile_store.room_estimate_cache,
-            robot_profile_store.room_times_learned,
+            robot_profile_store,
             region_names_across_maps(cloud_coordinator),
             cloud_coordinator.regions_by_pmap,
             robot_default_mode(ctx.state if isinstance(ctx.state, dict) else {}),
@@ -1076,7 +1070,7 @@ async def _phase_cloud(ctx: _SetupContext) -> None:
                     ctx.mission_archive, ctx.mission_store
                 )
         except Exception:  # noqa: BLE001
-            _LOGGER.warning(
+            robot_logger(_LOGGER, config_entry).warning(
                 "L5-ARC/L3-ARC: archive seeding failed — continuing setup "
                 "without archive-based baselines (will retry next restart)",
                 exc_info=True,
@@ -1144,6 +1138,8 @@ def _build_runtime_data(ctx: _SetupContext) -> RoombaData:
         setup_ts=time.time(),
         blid=ctx.config_entry.data[CONF_BLID],
         map_capability=ctx.map_capability,
+        capabilities=ctx.capabilities,
+        capabilities_at_setup=ctx.capabilities,
         renderer=ctx.renderer,
         geometry_store=ctx.geometry_store,
         maintenance_store=ctx.maintenance_store,
@@ -1252,6 +1248,8 @@ async def _phase_finalize(ctx: _SetupContext) -> None:
     # (or any other entity) evaluates the message that ended a silence.
     from .callbacks import make_mqtt_stamp_callback
     roomba.register_on_message_callback(make_mqtt_stamp_callback(config_entry))
+    # Capabilities follow the messages (4.7-4), before any entity reads them.
+    roomba.register_on_message_callback(capabilities.make_classic_listener(config_entry, hass))
     # "Running" while the battery charges (4.6.0, command_watch.py).
     from .command_watch import make_classic_state_callback
     roomba.register_on_message_callback(make_classic_state_callback(hass, config_entry))
@@ -1282,6 +1280,16 @@ async def _phase_finalize(ctx: _SetupContext) -> None:
         )
         config_entry.runtime_data.live_position = _live_position
         config_entry.async_on_unload(_live_position.stop)
+
+    # THE OBSTACLE REVIEW (4.7.0b15, #271): fetched after each mission
+    # when its option is on and the account is there to ask. Before the
+    # platforms, so the sensor finds it.
+
+    if obstacle_review_enabled(config_entry) and config_entry.runtime_data.has_cloud:
+        _obstacle_review = ObstacleReviewChecker(hass, config_entry)
+        config_entry.runtime_data.obstacle_review = _obstacle_review
+        _obstacle_review.start()
+        config_entry.async_on_unload(_obstacle_review.stop)
 
     config_entry.runtime_data.loaded_platforms = list(platforms)
     await async_setup_care_guides(hass)
@@ -1571,6 +1579,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: RoombaConfigEntry
         )
 
     _seed_reload_baseline(hass, config_entry)
+    # Events already fired stay fired over a restart (@liblit).
+    from .repairs import async_load_event_latches  # noqa: PLC0415
+
+    await async_load_event_latches(hass, config_entry.entry_id)
 
     # HOW A MISSION ENDED, as a type (4.6.0): both generations fire the
     # mission-completed event this listens to; one place, before the paths
@@ -1582,16 +1594,25 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: RoombaConfigEntry
     if _connection_type(config_entry) == ConnectionType.CLOUD_ONLY:
         return await _async_setup_entry_prime(hass, config_entry)
 
+    # Moved to the local connection: the advice to move is done with.
+    from .repairs import async_clear_classic_on_cloud  # noqa: PLC0415
+
+    async_clear_classic_on_cloud(hass, config_entry.entry_id)
+
     ctx = _SetupContext(hass=hass, config_entry=config_entry)
 
     if not await _phase_connect(ctx):
         return False
+    # A silent Clean Base is still one (#285 follow-up), before the
+    # first reading of the dock.
+    await capabilities.async_recall_clean_base(hass, config_entry.entry_id, ctx.state)
 
     await _phase_spatial(ctx)
     await _phase_data(ctx)
     await _phase_cloud(ctx)
 
     config_entry.runtime_data = _build_runtime_data(ctx)
+    await capabilities.async_check_classification(hass, config_entry)
 
     await _phase_finalize(ctx)
 
@@ -1723,19 +1744,19 @@ async def _async_fetch_prime_time_estimates(config_entry: RoombaConfigEntry) -> 
     """
     from roombapy_prime.models import TimeEstimates  # noqa: PLC0415
 
-    robot = config_entry.runtime_data.prime_robot if config_entry.runtime_data else None
-    if robot is None:
+    rest = prime_rest(config_entry.runtime_data) if config_entry.runtime_data else None
+    if rest is None:
         return
     try:
-        raw = await robot.get_time_estimates()
+        raw = await rest.get_time_estimates()
         record_success("time estimates")
         config_entry.runtime_data.prime_time_estimates = TimeEstimates.from_json(raw)
 
         # REMEMBER THEM. This response is fetched once and held in
         # memory; nothing survived a restart or a day where the cloud
         # returned less than it had before.
-        # LATE: `sensor_rooms` imports `entity`, which imports the
-        # package -- a module-level import here is a genuine cycle.
+        # LATE: no cycle since 4.6.13 (see scripts/check_late_imports.py);
+        # the sensor helpers are loaded when this runs, not at import.
         from .sensor_rooms import (  # noqa: PLC0415
             remember_confident_estimates,
         )
@@ -1836,21 +1857,63 @@ def _reload_on_prime_prefix_change(
 
 
 async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConfigEntry) -> bool:
-    """Entirely separate setup path for CLOUD_ONLY (V4/Prime) entries.
+    """Set up a CLOUD_ONLY (Prime) entry, in phases like the Classic setup.
 
-    v4.0.0a0 MVP scope: cloud login, MQTT connect, PrimeCoordinator
-    running, vacuum entity (start/pause/stop/dock/locate -- see
-    vacuum.py's CLOUD_ONLY branches). Forwards only PRIME_PLATFORMS
-    (currently just Platform.VACUUM) -- a connectivity/error sensor is
-    planned but not yet built (sensor.py has no CLOUD_ONLY awareness at
-    all), see ROOMBA_PLUS_VERSION_PLAN_v4_onwards.md's
-    Implementierungs-Checkliste.
+        1. _prime_phase_connect   -- the account's login, the robot, the
+                                     mission and status coordinators
+        2. _prime_phase_cloud     -- schedules, parts, household, serial
+        3. _prime_phase_data      -- blocking manager and the stores
+        4. _build_prime_runtime_data
+        5. _prime_phase_finalize  -- capabilities, restored state,
+                                     listeners, platforms, first sync
 
     THE LOGIN BELONGS TO THE ACCOUNT (4.3): cloud_account.async_acquire()
     hands out the one every entry on the same account shares, or the one
     the config flow has just made for this entry. See the comment at the
-    login below.
+    login in _prime_phase_connect.
     """
+    ctx = _PrimeSetupContext(hass=hass, config_entry=config_entry)
+    await _prime_phase_connect(ctx)
+    await _prime_phase_cloud(ctx)
+    await _prime_phase_data(ctx)
+    config_entry.runtime_data = _build_prime_runtime_data(ctx)
+    await _prime_phase_finalize(ctx)
+    return True
+
+
+@dataclasses.dataclass
+class _PrimeSetupContext:
+    """What the Prime setup phases hand on, as _SetupContext for Classic.
+
+    A field without a default is set by its phase before any later phase
+    reads it."""
+
+    hass: HomeAssistant
+    config_entry: RoombaConfigEntry
+    # ── Phase 1: connection ───────────────────────────────────────────────────
+    blid: str = ""
+    username: str = ""
+    prime_robot: Any = None
+    prime_rest: Any = None
+    coordinator: PrimeCoordinator = dataclasses.field(init=False)
+    status_coordinator: PrimeStatusCoordinator = dataclasses.field(init=False)
+    # ── Phase 2: cloud ────────────────────────────────────────────────────────
+    schedule_coordinator: PrimeScheduleCoordinator = dataclasses.field(init=False)
+    parts_coordinator: PrimePartsCoordinator = dataclasses.field(init=False)
+    household_id: str | None = None
+    serial_info: Any = None
+    # ── Phase 3: data ─────────────────────────────────────────────────────────
+    blocking_manager: BlockingManager | None = None
+    maintenance_store: MaintenanceStore = dataclasses.field(init=False)
+    favorites: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    profile_store: RobotProfileStore = dataclasses.field(init=False)
+    timer_store: MissionTimerStore = dataclasses.field(init=False)
+    mission_store: MissionStore = dataclasses.field(init=False)
+
+
+async def _prime_phase_connect(ctx: _PrimeSetupContext) -> None:
+    """Log in through the account and start the two push coordinators."""
+    hass, config_entry = ctx.hass, ctx.config_entry
     blid = config_entry.data[CONF_BLID]
     username = config_entry.data[CONF_IROBOT_USERNAME]
     password = config_entry.data[CONF_IROBOT_PASSWORD]
@@ -1897,7 +1960,17 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
         account = await async_acquire(
             hass, config_entry.entry_id, username, password, mqtt_blid=blid
         )
-        prime_robot = await account.prime_robot(blid, auto_refresh=True)
+        # A CLASSIC ROBOT SET UP OVER THE CLOUD RUNS AS IT DID. Up to 4.6.5
+        # the Vac and Combo Essential were set up as Prime robots, cloud
+        # only; roombapy-prime 0.9.3 moved them to Classic, and 4.6.6 and
+        # 4.6.7 refused such an entry outright -- a user lost an Essential
+        # that had worked that way. roombapy-prime 0.9.4 builds the robot
+        # when asked; a repair issue says the local connection is the
+        # better one and how to move (#265).
+        classic_on_cloud = account.generation(blid) == "classic"
+        prime_robot = await account.prime_robot(
+            blid, auto_refresh=True, allow_classic=classic_on_cloud
+        )
     except AuthCredentialsError as exc:
         raise exceptions.ConfigEntryAuthFailed(
             f"V4/Prime cloud login rejected for {blid}: {exc}",
@@ -1925,18 +1998,36 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
     # above -- see PrimeStatusCoordinator's own docstring for why).
     # Reuses the same, already-connected prime_robot -- does not open
     # a second MQTT connection.
-    status_coordinator = PrimeStatusCoordinator(hass, config_entry, blid, prime_robot)
+    from . import repairs  # noqa: PLC0415
+
+    if classic_on_cloud:
+        repairs.async_note_classic_on_cloud(hass, config_entry)
+    else:
+        repairs.async_clear_classic_on_cloud(hass, config_entry.entry_id)
+    status_coordinator = PrimeStatusCoordinator(
+        hass, config_entry, blid, prime_robot, classic_on_cloud=classic_on_cloud
+    )
     await status_coordinator.async_start()
 
+    ctx.blid, ctx.username = blid, username
+    ctx.prime_robot = prime_robot
+    ctx.prime_rest = PrimeRest(account.prime_rest(), blid)
+    ctx.coordinator, ctx.status_coordinator = coordinator, status_coordinator
+
+
+async def _prime_phase_cloud(ctx: _PrimeSetupContext) -> None:
+    """Schedules, parts, household and serial: each best-effort."""
+    hass, config_entry = ctx.hass, ctx.config_entry
+    blid, prime_robot = ctx.blid, ctx.prime_robot
     # Consumable parts. Best-effort on purpose: this is enrichment, and
     # a robot whose parts endpoint is unreachable should still finish
     # setting up with everything else working. Same reasoning as the
     # household lookup below.
     schedule_coordinator = PrimeScheduleCoordinator(
-        hass, prime_robot, blid, config_entry
+        hass, ctx.prime_rest, blid, config_entry
     )
 
-    parts_coordinator = PrimePartsCoordinator(hass, prime_robot, blid, config_entry)
+    parts_coordinator = PrimePartsCoordinator(hass, ctx.prime_rest, blid, config_entry)
     try:
         await parts_coordinator.async_config_entry_first_refresh()
     except Exception as exc:  # noqa: BLE001
@@ -1978,7 +2069,7 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
     # page missing model/serial is a far better failure mode than blocking
     # the entire V4/Prime setup over it.
     try:
-        serial_info = await prime_robot.get_serial_number_data()
+        serial_info = await ctx.prime_rest.get_serial_number_data()
     except Exception:  # noqa: BLE001
         _LOGGER.warning(
             "roomba_plus: could not resolve serial/model info for %s -- device "
@@ -1988,6 +2079,13 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
 
     _async_note_unknown_sku(getattr(serial_info, "sku", None), blid)
 
+    ctx.schedule_coordinator, ctx.parts_coordinator = schedule_coordinator, parts_coordinator
+    ctx.household_id, ctx.serial_info = household_id, serial_info
+
+
+async def _prime_phase_data(ctx: _PrimeSetupContext) -> None:
+    """The blocking manager and the stores Prime has."""
+    hass, config_entry = ctx.hass, ctx.config_entry
     # NEW (this session): BlockingManager was never instantiated for
     # Prime entries at all -- roomba_plus.smart_start's blocking-sensor
     # gate simply didn't exist for Prime, on top of the separate crash
@@ -2031,7 +2129,7 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
         if prime_maintenance_store.seed_care(care_reminders_enabled(config_entry.options)):
             await prime_maintenance_store.async_save(hass, config_entry.entry_id)
     except Exception:  # noqa: BLE001
-        _LOGGER.warning(
+        robot_logger(_LOGGER, config_entry).warning(
             "Roomba+ Prime: could not load maintenance store; maintenance dates "
             "will start empty",
             exc_info=True,
@@ -2080,7 +2178,7 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
     try:
         await prime_profile_store.async_load(hass, config_entry.entry_id)
     except Exception:  # noqa: BLE001
-        _LOGGER.warning(
+        robot_logger(_LOGGER, config_entry).warning(
             "Roomba+ Prime: could not load robot profile store; mission "
             "statistics will start empty",
             exc_info=True,
@@ -2090,7 +2188,7 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
     try:
         await prime_timer_store.async_load(hass, config_entry.entry_id)
     except Exception:  # noqa: BLE001
-        _LOGGER.warning(
+        robot_logger(_LOGGER, config_entry).warning(
             "Roomba+ Prime: could not load mission timer store; progress will "
             "start empty",
             exc_info=True,
@@ -2130,18 +2228,39 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
         # unreadable store must not stop the robot from being set up --
         # an empty store degrades some sensors, a raised exception costs
         # the user their whole integration.
-        _LOGGER.warning(
+        robot_logger(_LOGGER, config_entry).warning(
             "Roomba+ Prime: could not load mission history store; statistics "
             "sensors will start empty",
             exc_info=True,
         )
 
-    config_entry.runtime_data = RoombaData(
+    ctx.blocking_manager = blocking_manager
+    ctx.maintenance_store = prime_maintenance_store
+    ctx.favorites = prime_favorites
+    ctx.profile_store = prime_profile_store
+    ctx.timer_store = prime_timer_store
+    ctx.mission_store = prime_mission_store
+
+
+def _build_prime_runtime_data(ctx: _PrimeSetupContext) -> RoombaData:
+    """The entry's runtime data from what the phases found."""
+    hass = ctx.hass
+    blid, prime_robot = ctx.blid, ctx.prime_robot
+    coordinator, status_coordinator = ctx.coordinator, ctx.status_coordinator
+    parts_coordinator = ctx.parts_coordinator
+    schedule_coordinator = ctx.schedule_coordinator
+    household_id, serial_info = ctx.household_id, ctx.serial_info
+    blocking_manager = ctx.blocking_manager
+    prime_mission_store, prime_maintenance_store = ctx.mission_store, ctx.maintenance_store
+    prime_timer_store, prime_profile_store = ctx.timer_store, ctx.profile_store
+    prime_favorites = ctx.favorites
+    return RoombaData(
         blid=blid,
         roomba=None,
         setup_ts=time.time(),
         connection_type=ConnectionType.CLOUD_ONLY,
         prime_robot=prime_robot,
+        prime_rest=ctx.prime_rest,
         prime_coordinator=coordinator,
         mission_store=prime_mission_store,
         maintenance_store=prime_maintenance_store,
@@ -2155,6 +2274,23 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
         prime_serial_info=serial_info,
         blocking_manager=blocking_manager,
         hass_ref=hass,
+    )
+
+
+async def _prime_phase_finalize(ctx: _PrimeSetupContext) -> None:
+    """Capabilities, restored state, listeners, platforms, first sync."""
+    hass, config_entry = ctx.hass, ctx.config_entry
+    blid, username, prime_robot = ctx.blid, ctx.username, ctx.prime_robot
+    coordinator, status_coordinator = ctx.coordinator, ctx.status_coordinator
+    prime_mission_store, serial_info = ctx.mission_store, ctx.serial_info
+    prime_favorites = ctx.favorites
+    # WHAT IT CAN DO (4.7-4), from the status shadow, kept current.
+    capabilities.note_prime(config_entry.runtime_data)
+    await capabilities.async_check_classification(hass, config_entry)
+    config_entry.async_on_unload(
+        status_coordinator.async_add_listener(
+            lambda: capabilities.note_prime(config_entry.runtime_data)
+        )
     )
 
     # THE LAST ERROR, for `last_error_code`/`last_error_at` on Prime
@@ -2263,11 +2399,27 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
     # `schedHold`, Prime disables the schedules, because Prime accepts a
     # write to `schedHold` and runs anyway (APK research 10: the field
     # has no consumer in the Prime app at all).
+    #
+    # AND STARTED (4.8.2). It was built here and never started, so it
+    # listened to nobody: presence scheduling on Prime did nothing.
+    presence = PresenceManager(hass, config_entry)
+    await presence.async_load()
     if config_entry.options.get(CONF_PRESENCE_SCHEDULING_ENABLED):
-        config_entry.runtime_data.presence_manager = PresenceManager(
-            hass, config_entry
-        )
+        config_entry.runtime_data.presence_manager = presence
+        presence.start()
+        # STOPPED WITH THE ENTRY (4.8.3, review P1): the unload below
+        # does not reach it, and after each reload the old manager went
+        # on pausing, beside the new one, and overwrote its stored pause.
+        config_entry.async_on_unload(presence.cancel)
         _LOGGER.debug("Roomba+ Prime: presence manager active")
+    if presence.holds_paused_schedules and not presence.will_resume:
+        # A PAUSE NOBODY WILL END: switched off, no person left to watch,
+        # or asking instead of resuming (4.8.3, review P6). The schedules
+        # it paused would stay off for good, so they are switched back on
+        # once.
+        config_entry.async_create_background_task(
+            hass, presence.async_release(), name="roomba_plus_presence_release"
+        )
 
     # DEMAND CLEANING FOR PRIME TOO (4.5.0). The Prime branch of the
     # manager -- the robot's own per-room score and threshold -- was
@@ -2363,7 +2515,6 @@ async def _async_setup_entry_prime(hass: HomeAssistant, config_entry: RoombaConf
         "Roomba+ (V4/Prime) connected to cloud for %s (blid=%s)", username, blid
     )
     _reload_on_prime_prefix_change(hass, config_entry, prime_robot)
-    return True
 
 
 @callback
@@ -2373,21 +2524,37 @@ def _async_clear_repair_issues(
     """Remove every repair issue this entry can raise.
 
     See the note in `async_unload_entry`. Both forms are covered: the
-    per-entry ids that carry `entry_id`, and the two singletons that do
-    not (`smart_zones_need_naming`, `zones_need_naming`).
+    per-entry ids that carry `entry_id`, and the singletons from before
+    they did (`smart_zones_need_naming`, `zones_need_naming`).
     """
     from homeassistant.helpers import issue_registry as ir  # noqa: PLC0415
+
+    from .repairs import furniture_issue_prefix  # noqa: PLC0415
 
     entry_id = config_entry.entry_id
     for issue_id in (
         f"smart_zones_need_naming_{entry_id}",
+        f"zones_need_naming_{entry_id}",
         f"mqtt_watchdog_{entry_id}",
         f"segments_changed_{entry_id}",
+        f"classic_robot_on_cloud_{entry_id}",
+        f"dock_contact_health_{entry_id}",
+        f"battery_contact_suspect_{entry_id}",
+        f"map_retrain_workflow_{entry_id}",
+        f"maintenance_baselines_reset_{entry_id}",
+        f"observed_zones_detected_{entry_id}",
         "smart_zones_need_naming",
         "zones_need_naming",
+        "maintenance_baselines_reset",
+        "observed_zones_detected",
     ):
         with contextlib.suppress(Exception):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
+    prefix = furniture_issue_prefix(entry_id)
+    with contextlib.suppress(Exception):
+        for domain, issue_id in list(ir.async_get(hass).issues):
+            if domain == DOMAIN and issue_id.startswith(prefix):
+                ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
 async def async_unload_entry(
@@ -2397,7 +2564,8 @@ async def async_unload_entry(
 
     NEW (V4/Prime): CLOUD_ONLY entries take a short, separate path --
     no local platforms list gating on map_capability, no mission-timer/
-    presence-manager cleanup (neither exists for a CLOUD_ONLY entry) --
+    presence-manager cleanup (a CLOUD_ONLY entry stops its presence manager
+    through async_on_unload; it has no blocking queue of its own) --
     just unloading PRIME_PLATFORMS and disconnecting the PrimeRobot.
 
     CORRECTED (this session): blocking_manager cleanup was missing from
@@ -2422,6 +2590,10 @@ async def async_unload_entry(
     # Cleared on unload rather than on remove, because a reload is the
     # common case and the conditions are re-evaluated on setup anyway.
     _async_clear_repair_issues(hass, config_entry)
+    mission_recorder.async_stop_for_entry(hass, config_entry.entry_id)
+    from .repairs import async_flush_event_latches  # noqa: PLC0415
+
+    await async_flush_event_latches(config_entry.entry_id)
 
     if config_entry.runtime_data.connection_type == ConnectionType.CLOUD_ONLY:
         from .const import PRIME_PLATFORMS
@@ -2450,6 +2622,12 @@ async def async_unload_entry(
         # Classic has done this since v3.3.0, found in its own bug hunt.
         # The Prime path was written later and did not inherit it: the
         # short CLOUD_ONLY branch returns before that code is reached.
+        path_turn = getattr(config_entry.runtime_data, "path_turn", None)
+        if isinstance(path_turn, PathTurnLearner):
+            try:
+                await path_turn.async_flush()
+            except Exception:  # noqa: BLE001 — unload must never fail on this
+                _LOGGER.debug("Path turn unload flush failed", exc_info=True)
         mts = config_entry.runtime_data.mission_timer_store
         if mts is not None:
             try:
@@ -2463,16 +2641,9 @@ async def async_unload_entry(
                     exc_info=True,
                 )
 
-        # SERVICES ARE REMOVED WITH THE LAST ENTRY, whichever generation
-        # it is.
-        #
-        # The Classic path has done this since services existed; the
-        # Prime branch returns before reaching it. So somebody whose only
-        # robot was a Prime removed the integration and kept eighteen
-        # registered actions pointing at nothing.
-        #
-        # Found by the generation-parity check on its first run, which is
-        # what that check is for.
+        # No service teardown here, on either path: the actions are
+        # registered once in `async_setup` and stay (quality scale rule
+        # `action-setup`).
         return unload_ok
 
     data = config_entry.runtime_data
@@ -2509,6 +2680,12 @@ async def async_unload_entry(
                 await mts.async_save(hass, config_entry.entry_id)
             except Exception:  # noqa: BLE001 — unload must never fail on this
                 _LOGGER.debug("MTS unload flush failed", exc_info=True)
+        path_turn = getattr(config_entry.runtime_data, "path_turn", None)
+        if isinstance(path_turn, PathTurnLearner):
+            try:
+                await path_turn.async_flush()
+            except Exception:  # noqa: BLE001 — unload must never fail on this
+                _LOGGER.debug("Path turn unload flush failed", exc_info=True)
 
         # `roomba` IS SET FROM HERE DOWN. The CLOUD_ONLY branch above
         # returns before reaching this code, so a Prime entry -- which
@@ -2582,6 +2759,13 @@ async def _async_reload_on_options_change(
         # and switching it off left the manager running.
         CONF_PRESENCE_SCHEDULING_ENABLED,
         CONF_DEMAND_CLEANING_ENABLED,
+        # 4.7.0b17: the obstacle review checker and its sensor exist when
+        # the option was on at setup (@Jamd-PT, #271: saved, nothing
+        # appeared until a manual reload).
+        CONF_OBSTACLE_REVIEW,
+        # The dirt correlation sensor exists when sensors are chosen at
+        # setup; new on Prime in 4.8 (review 4.8, U7).
+        CONF_CORRELATION_ENTITIES,
     }
     # EVERY KEY WITH ITS DEFAULT, on both sides. The maintenance list was
     # missing above, so switching it on reloaded only by accident: the
@@ -2595,6 +2779,7 @@ async def _async_reload_on_options_change(
         CONF_REGION_SENSORS: DEFAULT_REGION_SENSORS,
         CONF_PRESENCE_SCHEDULING_ENABLED: False,
         CONF_DEMAND_CLEANING_ENABLED: False,
+        CONF_OBSTACLE_REVIEW: DEFAULT_OBSTACLE_REVIEW,
     }
 
     def _get(source: Mapping[str, Any], key: str) -> Any:
@@ -2607,7 +2792,7 @@ async def _async_reload_on_options_change(
         # EVERY existing installation's first-ever options save (even an
         # unrelated one) look like a change and trigger a spurious extra
         # reload -- harmless, but avoidable.
-        if key == CONF_BLOCKING_SENSORS:
+        if key in (CONF_BLOCKING_SENSORS, CONF_CORRELATION_ENTITIES):
             return list(source.get(key) or [])
         return source.get(key, _DEFAULTS.get(key))
 
@@ -2651,8 +2836,8 @@ async def async_connect_or_timeout(
                     break
                 await asyncio.sleep(1)
             await asyncio.sleep(2)
-            cap = roomba_reported_state(roomba).get("cap", {})
-            if cap.get("pmaps", 0) > 0 or cap.get("maps", 0) > 1:
+            cap = roomba_reported_state(roomba).get("cap")
+            if capabilities.keeps_persistent_maps(cap):
                 for _ in range(6):
                     if roomba_reported_state(roomba).get("pmaps"):
                         break
@@ -2707,27 +2892,6 @@ def _async_register_views(hass: HomeAssistant) -> None:
     # 4.2.19 -- the map the naming forms show
     hass.http.register_view(NamingMapView())
     hass.data["_roomba_plus_view_registered"] = True
-
-
-def roomba_reported_state(roomba: RoombaClient | None) -> dict[str, Any]:
-    """Return the 'reported' sub-dict from master_state.
-
-    Uses ``or {}`` rather than a dict default so that an explicit JSON null
-    (``{"state": null}``) — which a sparse or initial MQTT frame can produce —
-    is coerced to an empty dict instead of raising AttributeError. A dict
-    default (``.get("state", {})``) only guards against a *missing* key, not a
-    present-but-null value.
-
-    NEW (V4/Prime): roomba is None for CLOUD_ONLY entries -- returns {}
-    rather than crashing, same reasoning as RoombaData.roomba_reported_state()
-    (models.py): honest "no data available", not a fabricated guess. Every
-    one of this function's 59+ call sites across the integration goes
-    through here, so this single guard is what keeps all of them safe for
-    a Prime entity without touching each call site individually.
-    """
-    if roomba is None:
-        return {}
-    return (roomba.master_state.get("state") or {}).get("reported") or {}
 
 
 # ── Exceptions ────────────────────────────────────────────────────────────────
@@ -2803,6 +2967,11 @@ _STORAGE_KEYS_TO_REMOVE: Final[list[tuple[str, str]]] = [
     ("robot_profile_store", "roomba_plus_robot_profile_{entry_id}"),
     ("room_seg_store", "roomba_plus_roomseg_{entry_id}"),
     ("image (map render state)", "roomba_plus_map_{entry_id}"),
+    # Events already fired, so a restart does not repeat them (@liblit).
+    ("event latches", "roomba_plus_event_latch_{entry_id}"),
+    # The capability decisions with their migrations (4.7.0b3). Missing
+    # here until 4.7.0b8, so a removed entry left its file behind.
+    ("capabilities", "roomba_plus_capabilities_{entry_id}"),
     ("image (mission checkpoint)", "roomba_plus_map_checkpoint_{entry_id}"),
     # Prime map PNG, added this session with the map persistence.
     # Found by a bug hunt rather than a test: a new Store was created
@@ -2817,6 +2986,8 @@ _STORAGE_KEYS_TO_REMOVE: Final[list[tuple[str, str]]] = [
     ("prime room names", "roomba_plus_prime_room_names_{entry_id}"),
     # The turn of requested positions, learned per map (4.5.0b3).
     ("path turn", "roomba_plus_path_turn_{entry_id}"),
+    # What presence scheduling paused, across restarts (4.8.2).
+    ("presence pause", "roomba_plus_presence_{entry_id}"),
 ]
 
 
@@ -2842,7 +3013,7 @@ async def async_remove_entry(
             await Store(hass, 1, key).async_remove()
             removed += 1
         except Exception:  # noqa: BLE001 — one failure must not block the rest
-            _LOGGER.warning(
+            robot_logger(_LOGGER, config_entry).warning(
                 "Roomba+ removal: failed to delete storage for %s (key=%s)",
                 label, key, exc_info=True,
             )

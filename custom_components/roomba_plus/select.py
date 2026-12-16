@@ -2,8 +2,8 @@
 
 Dropdown settings that map to set_preference() delta commands:
 
-  CleaningPassesSelect — Auto / One pass / Two passes
-                         via noAutoPasses + twoPass preferences
+  CleaningPassesSelect — auto / one_pass / two_passes (shown as Auto,
+                         One pass, Two passes) via noAutoPasses + twoPass
 
 Only created when the robot supports multi-pass (cap.multiPass present).
 """
@@ -17,16 +17,14 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import roomba_reported_state
+from .reported_state import roomba_reported_state
+from . import capabilities
 from .const import (
-    CLEAN_MODE_LABELS,
     DOMAIN,
     FAN_SPEED_AUTOMATIC,
     FAN_SPEED_ECO,
     FAN_SPEED_PERFORMANCE,
     FAN_SPEEDS,
-    has_carpet_boost,
-    has_smart_map,
 )
 from .entity import IRobotEntity
 from .entity_cleanup import async_remove_entities_by_suffix
@@ -39,10 +37,16 @@ from .zone_naming import collect_region_ids, resolve_zone_name, unlabelled_zone_
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
-# Option labels — must match CLEAN_MODE_LABELS values
-OPT_AUTO = CLEAN_MODE_LABELS["auto"]    # "Auto"
-OPT_ONE  = CLEAN_MODE_LABELS["one"]     # "One pass"
-OPT_TWO  = CLEAN_MODE_LABELS["two"]     # "Two passes"
+# OPTION KEYS, NOT ENGLISH TEXTS (4.8, Card I26). Until 4.8 the options
+# were "Auto", "One pass" and "Two passes": shown as they were in every
+# language, next to translated names, and a card had to compare English
+# words. The keys are the states of the `clean_mode` sensor, so both
+# translate alike. Home Assistant refuses an option outside the list
+# before the select sees it (`async_handle_select_option` is final), so
+# an automation with the old text has to change (docs/UPGRADING.md).
+OPT_AUTO = "auto"
+OPT_ONE = "one_pass"
+OPT_TWO = "two_passes"
 
 _PAD_WET_OPTIONS: list[str] = ["1", "2", "3"]  # Braava wetness levels (disposable + reusable)
 
@@ -90,6 +94,7 @@ async def async_setup_entry(
         from .prime_coordinator import get_prime_capability_flags  # noqa: PLC0415
         from .select_prime import (  # noqa: PLC0415
             PRIME_SELECTS,
+            PrimeSuctionLevelSelect,
             PrimeMapSelect,
             PrimeSettingSelect,
             PrimeZoneSelect,
@@ -121,7 +126,7 @@ async def async_setup_entry(
         present = _settings_keys(config_entry)
         sku = _robot_sku(config_entry)
 
-        selects = []
+        selects: list[SelectEntity] = []
         for description in PRIME_SELECTS:
             # Same "None means unknown, only an explicit 0 means absent"
             # contract the switches use: a robot that has not reported
@@ -162,6 +167,12 @@ async def async_setup_entry(
             # options is worse than no select.
             if values is not None and not values:
                 continue
+            if description.key == "prime_suction_level":
+                # Sent with each start since 4.8, not written (#279).
+                selects.append(
+                    PrimeSuctionLevelSelect(data.blid, config_entry, description)
+                )
+                continue
             selects.append(
                 PrimeSettingSelect(data.blid, config_entry, description, values)
             )
@@ -194,7 +205,7 @@ async def async_setup_entry(
         entities.append(CleaningPassesSelect(roomba, blid))
 
     # v2.2.0 — Carpet boost select (card fix P2)
-    if has_carpet_boost(state):
+    if capabilities.of_state(state).carpet_boost:
         entities.append(CarpetBoostSelect(roomba, blid))
     elif isinstance(state.get("cap"), dict) and state["cap"]:
         # 4.2.15: until 4.2.14 this select and the carpet boost sensor
@@ -233,7 +244,7 @@ async def async_setup_entry(
     # Smart Zone select: for Smart Map robots (i/s/j/m) with pmaps.
     # When cloud is active, cloud-sourced selects replace the repair-flow
     # based SmartZoneSelect — the repair issue is suppressed in that case.
-    if has_smart_map(state):
+    if capabilities.of_state(state).has_smart_map:
         if data.has_cloud:
             cc = data.cloud_coordinator
             active_pmap_id = cc.active_pmap_id  # type: ignore[union-attr]

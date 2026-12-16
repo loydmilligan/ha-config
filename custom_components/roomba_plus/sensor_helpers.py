@@ -18,8 +18,8 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
 
+from . import capabilities
 from .const import (
-    error_is_stale,
     lifetime_hours,
     CARPET_BOOST_LABELS,
     CLEAN_MODE_LABELS,
@@ -34,9 +34,9 @@ from .const import (
     active_charge_cycles,
     decode_not_ready,
     error_label,
-    has_clean_base,
     not_ready_entry,
 )
+from .mission_rules import error_is_stale
 from .entity import IRobotEntity, mission_in_progress
 from .parts_catalog import help_url_for, not_ready_help_url_for
 
@@ -176,7 +176,7 @@ def _error_value(entity: "IRobotEntity") -> str | None:
         error,
         prime=False,
         sku=state.get("sku"),
-        clean_base=has_clean_base(state),
+        clean_base=capabilities.of_state(state).has_clean_base,
         robot_name=getattr(getattr(entity, "_config_entry", None), "title", None),
     ) or (entity.vacuum.error_message or None)
     return label if label and label != "None" else None
@@ -673,8 +673,8 @@ def _parse_netinfo_addr(addr: object) -> str | None:
     """Parse netinfo.addr to a dotted-decimal IP string.
 
     NETINFO-FMT (v2.8.0) — netinfo.addr has two formats across firmware families:
-      - i/s/j-series (lewis/soho): dotted string, e.g. "192.168.1.5" → return as-is.
-      - 9-series (980/900): uint32 big-endian, e.g. 3232235777 → "192.168.1.1".
+      - i/s/j-series (lewis/soho): dotted string, e.g. "192.0.2.5" → return as-is.
+      - 9-series (980/900): uint32 big-endian, e.g. 3221225985 → "192.0.2.1".
 
     Returns None for missing or unparsable values.
     """

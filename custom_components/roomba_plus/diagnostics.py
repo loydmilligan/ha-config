@@ -18,6 +18,7 @@ from typing import Any, Final
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
+from . import travel_rooms
 from .live_position import LivePositionStream
 from .prime_coordinator import prime_reported_state as _state_from_shadows
 from .redaction import _MAC_PATTERN, _SECRET_SUBSTRINGS, _is_secret_key  # noqa: F401 - re-exported
@@ -39,14 +40,9 @@ from .const import (
 from .map_renderer import fallback_font_names
 from .room_layout import layout_diagnostics, polygon_walls
 from .withheld_features import withheld_features
-from .const import (
-    DIAG_REDACT_KEYS,
-    DOMAIN,
-    error_label,
-    ROOM_EVENT_DONE_STATUSES,
-    fin_events_in_order,
-    room_event_was_cleaned,
-)
+from . import capabilities
+from .const import DIAG_REDACT_KEYS, DOMAIN, error_label, ROOM_EVENT_DONE_STATUSES
+from .mission_rules import fin_events_in_order, room_event_was_cleaned
 from .models import ConnectionType, RoombaConfigEntry
 from .binary_sensor import _prime_reports_tank
 from .cloud_account import async_diagnostics as cloud_account_diagnostics
@@ -59,6 +55,8 @@ from .cloud_coordinator import (
     umf_user_turn_rad,
 )
 from .room_cleaning import resolve_user_pmapv_id
+from .reported_state import roomba_reported_state
+from .prime_rest import prime_rest
 
 _CLOUD_REDACT = DIAG_REDACT_KEYS | {"irobot_username", "irobot_password"}
 
@@ -514,14 +512,14 @@ async def _favourites_diagnostics(data: Any, config_entry: Any) -> dict[str, Any
         ),
     }
 
-    robot = getattr(data, "prime_robot", None)
-    if robot is not None:
+    rest = prime_rest(data)
+    if rest is not None:
         result["source"] = "prime_robot.get_favorites()"
         result["count"] = len(getattr(data, "prime_favorites", None) or [])
         # THE COUNT ALONE CANNOT DISTINGUISH the causes that produce an
         # empty list, so the raw response goes in beside it.
         try:
-            result["raw"] = await robot.get_favorites_raw()
+            result["raw"] = await rest.get_favorites_raw()
         except Exception as err:  # noqa: BLE001
             # Never raises: a diagnostics download that fails because
             # one section failed is worse than a section reporting why.
@@ -564,6 +562,33 @@ async def _favourites_diagnostics(data: Any, config_entry: Any) -> dict[str, Any
     return result
 
 
+def _prime_time_estimates_summary(data: Any) -> dict[str, Any]:
+    """iRobot's per-room time estimates, as Roomba+ holds them (#280).
+
+    @LasseBSJ's three rooms read 36 minutes where the app said about
+    15 and the same rooms had taken 18. A room has several estimates,
+    one per set of cleaning parameters, and Roomba+ takes the first
+    confident one without matching the mission's settings. What each
+    room offers, with its parameters, says whether that is why. Region
+    ids, parameters and seconds only.
+    """
+    estimates = getattr(data, "prime_time_estimates", None)
+    by_region = getattr(estimates, "by_region", None)
+    if not isinstance(by_region, dict):
+        return {"available": False}
+    rooms: dict[str, list[dict[str, Any]]] = {}
+    for rid, entries in by_region.items():
+        rooms[str(rid)] = [
+            {
+                "params": dict(getattr(entry, "params", None) or {}),
+                "seconds": getattr(entry, "seconds", None),
+                "confident": getattr(entry, "is_confident", None),
+            }
+            for entry in (entries or [])
+        ]
+    return {"available": True, "by_region": rooms}
+
+
 async def _prime_schedule_summary(data: Any) -> Any:
     """What get_schedules() returns, reduced to the deciding fields.
 
@@ -598,9 +623,9 @@ async def _prime_schedule_summary(data: Any) -> Any:
     rule for this section: no schedule names, no room ids, no household
     id -- only the fields that decide whether an occurrence is computed.
     """
-    robot = getattr(data, "prime_robot", None)
+    rest = prime_rest(data)
     household_id = getattr(data, "prime_household_id", None)
-    if robot is None or not household_id:
+    if rest is None or not household_id:
         return {
             "household_id_resolved": bool(household_id),
             "note": (
@@ -610,7 +635,7 @@ async def _prime_schedule_summary(data: Any) -> Any:
         }
 
     try:
-        raw = await robot.get_schedules_raw(household_id)
+        raw = await rest.get_schedules_raw(household_id)
     except Exception as exc:  # noqa: BLE001
         return {"household_id_resolved": True, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -731,6 +756,16 @@ def _mode_params(params: Any) -> dict[str, Any] | None:
         return None
     kept = {key: params[key] for key in _MODE_PARAM_KEYS if key in params}
     return kept or None
+
+
+def _withheld_unless_debug(value: Any) -> Any:
+    """`value` with debug logging on for Roomba+; otherwise a note that it
+    exists (or None when there is nothing)."""
+    if value is None:
+        return None
+    if _debug_logging_on():
+        return value
+    return "withheld: turn on debug logging for Roomba+ to include it"
 
 
 def _debug_logging_on() -> bool:
@@ -1242,6 +1277,37 @@ def _room_tracking_summary(data: Any) -> dict[str, Any] | str:
             if isinstance(tracker := getattr(data, "position_room", None), PositionRoomTracker)
             else None
         ),
+        "learned_runs": _learned_runs(getattr(data, "robot_profile_store", None)),
+        "travel_route": _travel_route(getattr(data, "robot_profile_store", None)),
+    }
+
+
+def _learned_runs(profile: Any) -> dict[str, Any] | None:
+    """The run log behind the learned room times (B10): how many runs,
+    how many taken out, from how many missions, and whether the runs of
+    earlier missions were worked out. Counts only."""
+    runs = getattr(profile, "room_runs", None)
+    if not isinstance(runs, list):
+        return None
+    return {
+        "runs": len(runs),
+        "excluded": sum(1 for r in runs if isinstance(r, dict) and r.get("excluded")),
+        "missions": len({r.get("mission") for r in runs if isinstance(r, dict)}),
+        "seeded": getattr(profile, "room_runs_seeded", None),
+    }
+
+
+def _travel_route(profile: Any) -> dict[str, Any] | None:
+    """Whether the travel signal counts as a room change on this robot
+    (#257): the decision and the missions behind it, as counts."""
+    checks = getattr(profile, "travel_checks", None)
+    if not isinstance(checks, list):
+        return None
+    return {
+        "trusted": travel_rooms.trusted(checks),
+        "missions_checked": len(checks),
+        "agreeing": sum(1 for c in checks if c.get("agrees")),
+        "last": [[c.get("travel"), c.get("cloud")] for c in checks[-3:]],
     }
 
 
@@ -1507,6 +1573,14 @@ def _vendor_capabilities(config_entry: Any) -> dict[str, Any]:
             if flat in body:
                 out[flat] = body[flat]
     return out
+
+
+def _capabilities(config_entry: Any) -> dict[str, Any] | None:
+    data = getattr(config_entry, "runtime_data", None)
+    now = getattr(data, "capabilities", None)
+    if not isinstance(now, capabilities.RobotCapabilities):
+        return None
+    return capabilities.as_diagnostics(getattr(data, "capabilities_at_setup", None), now)
 
 
 def _withheld_features(config_entry: Any, state: dict[str, Any]) -> dict[str, Any]:
@@ -1818,9 +1892,23 @@ async def _build_diagnostics(
     # Lazy import avoids circular dependency: diagnostics.py is imported by HA's
     # platform loader while __init__.py is still initialising.  By the time this
     # function is actually called, __init__.py is fully loaded.
-    from . import roomba_reported_state  # noqa: PLC0415
 
-    data = config_entry.runtime_data
+    # AN ENTRY THAT FAILED SETUP HAS NO runtime_data (#265): the download
+    # raised AttributeError exactly when it was wanted. What the entry
+    # itself holds still helps; the sweep below redacts it like the rest.
+    data = getattr(config_entry, "runtime_data", None)
+    if data is None:
+        return {
+            "setup": "not set up",
+            "state": str(getattr(config_entry, "state", "")),
+            "reason": getattr(config_entry, "reason", None),
+            "entry": {
+                "version": config_entry.version,
+                "minor_version": config_entry.minor_version,
+                "data": async_redact_data(dict(config_entry.data), _CLOUD_REDACT),
+                "options": async_redact_data(dict(config_entry.options), _CLOUD_REDACT),
+            },
+        }
 
     # REAL CRASH FOUND AND FIXED (architecture review, not a field
     # report): this whole function unconditionally accessed
@@ -1932,6 +2020,7 @@ async def _build_diagnostics(
             "withheld_features": _withheld_features(
                 config_entry, _shadow_state
             ),
+            "robot_capabilities": _capabilities(config_entry),
             "mission": {
                 k: v for k, v in (
                     (_shadow_state.get("cleanMissionStatus") or {})
@@ -2205,6 +2294,7 @@ async def _build_diagnostics(
             # room ids and schedule names are not needed to answer this
             # and would widen what a public paste contains.
             "prime_schedules": await _prime_schedule_summary(data),
+            "prime_time_estimates": _prime_time_estimates_summary(data),
 
             # THREE BLOCKS THAT WERE ONLY EVER IN THE CLASSIC PATH, and
             # none of them is Classic-specific.
@@ -2354,6 +2444,12 @@ async def _build_diagnostics(
         # fails silently at whichever link is missing, and nothing said
         # which.
         "position_chain": _position_chain(data, config_entry.options),
+        # 4.7.0b15 (#271): the last obstacle review, counts only.
+        "obstacle_review": (
+            review.diagnostics()
+            if (review := getattr(data, "obstacle_review", None)) is not None
+            else None
+        ),
         "field_evidence": _field_evidence(data),
     }
     if data.renderer is not None:
@@ -2662,8 +2758,11 @@ async def _build_diagnostics(
         # 4.5.0 -- the maintenance entries, their parts and the catalogue
         "maintenance": _maintenance_report(data),
 
-        # Last known position
-        "position": state.get("pose"),
+        # THE LAST POSITION, WITHHELD LIKE THE PATH (4.6.13). Where the
+        # robot stands in the home is a coordinate, and AGENTS rule 6 says
+        # the diagnostics carry none; the debug capture redacts it too.
+        # With debug logging on it is included, as the path is.
+        "position": _withheld_unless_debug(state.get("pose")),
 
         # Bin / dock state
         "bin": state.get("bin"),
@@ -2681,6 +2780,9 @@ async def _build_diagnostics(
         # reinstalled three integrations to find out why. Empty when
         # everything this robot could have, it has.
         "withheld_features": _withheld_features(config_entry, state),
+        # WHAT THE ROBOT CAN DO, as the one place that decides it says
+        # (4.7-4), and what changed since setup: a reload applies it.
+        "robot_capabilities": _capabilities(config_entry),
         # WHAT IROBOT'S OWN APP OFFERS ON THIS ROBOT.
         #
         # Reported, NOT enforced. `cwia` says whether iRobot's "Clean

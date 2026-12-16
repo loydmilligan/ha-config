@@ -26,12 +26,12 @@ from homeassistant.helpers.storage import Store
 
 from datetime import datetime, timedelta
 
+from . import capabilities
 from .const import (
     CARE_TASKS,
     CareTask,
     lifetime_hours,
     CONSUMABLE_ROLES,
-    is_mop,
     part_role,
 )
 from homeassistant.util import dt as dt_util
@@ -59,6 +59,10 @@ MAINTENANCE_LOG_SIZE = 30
 #: The shortest gap between two resets that is learned as a part's life,
 #: as a share of its series interval (4.5.4, `_learned_hours`).
 LEARNED_MIN_SHARE = 0.25
+
+
+#: How far back the dock contact repair looks for rising counters.
+DOCK_WINDOW_DAYS = 30
 
 
 def _parse(value: Any) -> datetime | None:
@@ -170,6 +174,17 @@ class MaintenanceStore:
     # HA restart, matching how every other maintenance figure behaves.
     cloud_parts: dict[str, dict[str, Any]] = field(default_factory=dict)
     cloud_parts_hydrated_at: str | None = None
+    # The whole life of each counted part (used + remaining, in the cloud's
+    # own unit) as of the last report that carried both. Right after a
+    # reset the cloud answers with the count used and no count remaining
+    # until the robot reports again (@msva17, @jamd-pt): the life is the
+    # part's, not the report's, and is kept across that gap.
+    cloud_part_lifespans: dict[str, int] = field(default_factory=dict)
+    # One sample a day of the dock contact counters (bbchg nChatters,
+    # nKnockoffs, nAborts), the last DOCK_WINDOW_DAYS days and the one
+    # before, for the dock contact repair: the counters are lifetime totals
+    # and say nothing about now (@kiwizznz). See note_dock_counters.
+    dock_counter_history: list[dict[str, Any]] = field(default_factory=list)
 
     # IA74-MAINT (v2.6.0) — clean/inspect timestamps (calendar-based, no bbrun.hr)
     wheel_cleaned_at: str | None = None
@@ -284,6 +299,17 @@ class MaintenanceStore:
                 if isinstance(raw_cloud_parts, Mapping) else {}
             )
             self.cloud_parts_hydrated_at = data.get("cloud_parts_hydrated_at")
+            raw_history = data.get("dock_counter_history")
+            self.dock_counter_history = [
+                dict(s) for s in raw_history
+                if isinstance(s, Mapping) and isinstance(s.get("at"), str)
+                and isinstance(s.get("counts"), Mapping)
+            ] if isinstance(raw_history, list) else []
+            raw_lifespans = data.get("cloud_part_lifespans")
+            self.cloud_part_lifespans = {
+                str(k): int(v) for k, v in raw_lifespans.items()
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0
+            } if isinstance(raw_lifespans, Mapping) else {}
             # IA74-MAINT: calendar-based inspect timestamps
             self.wheel_cleaned_at   = data.get("wheel_cleaned_at")
             self.contact_cleaned_at = data.get("contact_cleaned_at")
@@ -312,6 +338,76 @@ class MaintenanceStore:
         except (TypeError, ValueError) as exc:
             _LOGGER.warning("MaintenanceStore: failed to load data: %s", exc)
 
+    def note_dock_counters(
+        self, counts: Mapping[str, int], now: datetime
+    ) -> tuple[dict[str, int], int, bool]:
+        """The increase of the dock contact counters over the last days.
+
+        THE COUNTERS ARE LIFETIME TOTALS (@kiwizznz, 4.7.0b3). An i7+ with
+        48 knockoffs in some 860 missions raised the repair at every dock,
+        with the same numbers, and wiping the contacts as it advised could
+        not clear it. What matters is whether they are rising now.
+
+        Keeps one sample a day. The reference is the oldest sample in the
+        window, or the one just before it, so the increase covers up to
+        DOCK_WINDOW_DAYS days. It starts again from the current counts
+        when the contacts were marked cleaned after the reference was
+        taken, and when a counter went down (the robot was reset).
+
+        Returns (increase per counter, days covered, whether the history
+        changed and needs saving). A first sample has no increase.
+        """
+        history = self.dock_counter_history
+        current = {k: int(v) for k, v in counts.items()}
+        changed = False
+
+        def _at(sample: Mapping[str, Any]) -> datetime | None:
+            return _parse(sample.get("at"))
+
+        cleaned = _parse(self.contact_cleaned_at)
+        first = _at(history[0]) if history else None
+        last_counts = history[-1].get("counts", {}) if history else {}
+        if history and (
+            (cleaned is not None and first is not None and cleaned > first)
+            or any(current.get(k, 0) < int(last_counts.get(k, 0)) for k in current)
+        ):
+            history.clear()
+            changed = True
+
+        today = dt_util.as_local(now).date()
+        newest = _at(history[-1]) if history else None
+        if newest is None or dt_util.as_local(newest).date() != today:
+            history.append({"at": now.isoformat(), "counts": current})
+            changed = True
+
+        horizon = now - timedelta(days=DOCK_WINDOW_DAYS)
+        while len(history) > 1 and (_at(history[1]) or now) <= horizon:
+            history.pop(0)
+            changed = True
+
+        reference = history[0]
+        base = reference.get("counts", {})
+        increase = {k: max(0, v - int(base.get(k, 0))) for k, v in current.items()}
+        started = _at(reference) or now
+        return increase, max(0, (now - started).days), changed
+
+    def note_lifespan(self, part_id: str, used: Any, remaining: Any) -> bool:
+        """Keep a part's whole life from a report that carries both counts.
+
+        Returns True when the kept life changed (so it is saved)."""
+        def _count(value: Any) -> int | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return int(value)
+
+        used_n, left_n = _count(used), _count(remaining)
+        if used_n is None or left_n is None or used_n + left_n <= 0:
+            return False
+        if self.cloud_part_lifespans.get(part_id) == used_n + left_n:
+            return False
+        self.cloud_part_lifespans[part_id] = used_n + left_n
+        return True
+
     async def async_save(self, hass: HomeAssistant, entry_id: str) -> None:
         """Persist current reset values to hass.storage."""
         store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry_id}")
@@ -339,6 +435,8 @@ class MaintenanceStore:
             "clean_base_bag_baseline_seeded": self.clean_base_bag_baseline_seeded,
             "cloud_parts": self.cloud_parts,
             "cloud_parts_hydrated_at": self.cloud_parts_hydrated_at,
+            "cloud_part_lifespans": self.cloud_part_lifespans,
+            "dock_counter_history": self.dock_counter_history,
             # IA74-MAINT
             "wheel_cleaned_at":   self.wheel_cleaned_at,
             "contact_cleaned_at": self.contact_cleaned_at,
@@ -724,6 +822,8 @@ class MaintenanceStore:
             if self.cloud_parts.get(key) != snapshot:
                 self.cloud_parts[key] = snapshot
                 changed = True
+            if self.note_lifespan(key, snapshot["count_used"], snapshot["count_remaining"]):
+                changed = True
 
             spec = CONSUMABLE_ROLES.get(snapshot["role"] or "")
             if spec is None:
@@ -1028,7 +1128,7 @@ class MaintenanceStore:
     ) -> list[str]:
         """Return due consumables using the shared four-role lifecycle."""
         current_hr = lifetime_hours(vacuum_state)
-        is_mop_device = is_mop(dict(vacuum_state))
+        is_mop_device = capabilities.of_state(vacuum_state).has_pad
         items: list[str] = []
         for role, spec in CONSUMABLE_ROLES.items():
             # SKIP PARTS THE ROBOT DOES NOT HAVE.

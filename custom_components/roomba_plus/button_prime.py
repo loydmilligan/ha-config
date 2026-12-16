@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.const import EntityCategory
+from homeassistant.core import callback
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
@@ -36,7 +38,9 @@ from .const import (
     DOMAIN,
 )
 from .entity import IRobotEntity
-from .structural_failures import record_failure, record_success
+from .prime_parts import parts_the_robot_cannot_have
+from .entity_cleanup import async_remove_stale_entities
+from .favorites import async_run_favorite
 from .prime_commands import _send_confirmed
 from .services import async_send_watched
 from .prime_coordinator import _dock_reports_itself, get_prime_capability_flags
@@ -48,6 +52,8 @@ from .prime_favorites import (  # noqa: F401
     _raw_favorite_is_for,
     async_favorites_attribute,
 )
+from .robot_log import robot_logger
+from .sensor_prime import _KNOWN_PARTS
 
 if TYPE_CHECKING:
     from .models import RoombaConfigEntry
@@ -135,7 +141,7 @@ class PrimeFavoriteButton(IRobotEntity, ButtonEntity):
             self.hass, self._config_entry, "favorite",
             lambda: async_run_favorite(self._config_entry, self._favorite_id),
         ):
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._config_entry).warning(
                 "roomba_plus: favorite %s could not be run -- deleted in the "
                 "iRobot app, or carrying no commands",
                 self._favorite_id,
@@ -418,7 +424,6 @@ class PrimeLocateButton(IRobotEntity, ButtonEntity):
 
     _attr_has_entity_name = True
     _attr_translation_key = "prime_locate"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, blid: str, config_entry: RoombaConfigEntry) -> None:
         IRobotEntity.__init__(
@@ -437,6 +442,85 @@ class PrimeLocateButton(IRobotEntity, ButtonEntity):
             await _send_confirmed(robot, "find")
 
 
+class PrimeRepeatMissionButton(IRobotEntity, ButtonEntity):
+    """Repeat the last mission that was sent to the robot (4.8-10).
+
+    Classic repeats `lastCommand`, which carries the rooms. Prime's
+    carries three scalars, so the rooms come from the newest mission
+    record that says what it was asked to clean: its rooms and zones,
+    on its map, in its order, in its cleaning mode. A whole-home mission
+    is a plain start.
+    """
+
+    _live_state = True   # sends a command to the robot; unavailable when it cannot be reached
+    _attr_translation_key = "repeat_mission"
+    _attr_entity_category = None
+
+    def __init__(self, blid: str, config_entry: RoombaConfigEntry) -> None:
+        IRobotEntity.__init__(self, roomba=None, blid=blid, config_entry=config_entry)
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{self.robot_unique_id}_repeat_mission"
+
+    def _last_mission(self) -> dict[str, Any] | None:
+        store = getattr(self._config_entry.runtime_data, "mission_store", None)
+        for record in reversed(list(store.records if store is not None else [])):
+            if record.get("scope") in ("rooms", "whole_home"):
+                return dict(record)
+        return None
+
+    async def async_press(self) -> None:
+        record = self._last_mission()
+        if record is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_last_mission",
+            )
+        if record["scope"] == "whole_home":
+            await self._async_start_whole_home()
+            return
+        from .room_cleaning import async_get_room_cleaning_backend  # noqa: PLC0415
+
+        backend = async_get_room_cleaning_backend(self._config_entry, self.hass)
+        if backend is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_last_mission",
+            )
+        map_id = record.get("requested_map_id")
+        if not map_id:
+            # Stored before 4.8 and older than the cloud history the sync
+            # rereads: which ids were zones is not known, and a zone sent
+            # as a room cleans the room of its number (review 4.8, C6).
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="repeat_mission_unknown",
+            )
+        zones = set(record.get("requested_zone_ids") or [])
+        room_ids = [
+            f"{map_id}/" + (f"zid_{rid}" if rid in zones else rid)
+            for rid in record.get("requested_region_ids") or []
+        ]
+        mode = (record.get("cmd") or {}).get("operatingMode")
+        modes: list[int | None] | None = (
+            [mode] * len(room_ids) if isinstance(mode, int) else None
+        )
+        await async_send_watched(
+            self.hass, self._config_entry, "repeat_last_mission",
+            lambda: backend.clean_rooms(room_ids, operating_mode=modes),
+        )
+
+    async def _async_start_whole_home(self) -> None:
+        from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+        vacuum_id = er.async_get(self.hass).async_get_entity_id(
+            "vacuum", DOMAIN, self.robot_unique_id
+        )
+        if vacuum_id is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="no_last_mission",
+            )
+        await self.hass.services.async_call(
+            "vacuum", "start", {"entity_id": vacuum_id}, blocking=True,
+        )
+
+
 async def async_build_prime_buttons(
     config_entry: RoombaConfigEntry,
 ) -> list[ButtonEntity]:
@@ -453,6 +537,7 @@ async def async_build_prime_buttons(
 
     entities: list[ButtonEntity] = [
         PrimeLocateButton(data.blid, config_entry),
+        PrimeRepeatMissionButton(data.blid, config_entry),
         # The other half of the room/zone selector -- Classic has had
         # this pair for years and Prime had only the services.
         PrimeZoneCleanButton(data.blid, config_entry),
@@ -638,61 +723,6 @@ def build_prime_favorite_buttons(
     return buttons
 
 
-#: READ ONCE, AT SETUP, AND NEVER AGAIN.
-#:
-#: `__init__.py` calls this during entry setup and nothing refreshes it.
-#: A favourite created in the iRobot app after Home Assistant started
-#: therefore does not appear until the entry is reloaded -- which is not
-#: obvious to anyone testing, and has already produced a report that
-#: read as "favourites are broken".
-#:
-#: @chairstacker's sequence on a33: check (absent), delete both in the
-#: app, create a new one, check again (absent). The second check could
-#: not have found anything regardless of whether this path works,
-#: because nothing re-read the list.
-#:
-#: AND THE READ PATH DOES WORK ON AT LEAST ONE ROBOT. @jouwdan's Max 705
-#: returns its favourites through this same code. So "favourites are
-#: broken on Prime" is too broad a claim: something about one account's
-#: data differs, and a reload-then-look is the test that separates the
-#: two.
-#:
-#: NOT FIXED BY POLLING. Schedules are refreshed by a coordinator
-#: because they drive entities that appear and disappear; favourites
-#: drive buttons that would do the same, so the honest fix is a
-#: coordinator here too rather than a timer bolted on. That is a change
-#: worth making deliberately, not as a side effect of a bug report.
-async def async_run_favorite(
-    config_entry: RoombaConfigEntry, favorite_id: str
-) -> bool:
-    """Runs one favourite by ID. Returns whether anything was sent.
-
-    BY ID, not by name. A name is what the user typed in the iRobot app
-    and can change there at any time; an automation keyed on it breaks
-    silently when it does.
-    """
-    robot = getattr(config_entry.runtime_data, "prime_robot", None)
-    if robot is None:
-        return False
-
-    try:
-        favorites = await robot.get_favorites()
-        record_success("favourite list (run)")
-    except Exception:  # noqa: BLE001
-        record_failure("favourite list (run)", "reading favourites to run one")
-        _LOGGER.debug("roomba_plus: could not read favorites", exc_info=True)
-        return False
-
-    for favorite in favorites or []:
-        if str(getattr(favorite, "favorite_id", "")) != str(favorite_id):
-            continue
-        commands = list(getattr(favorite, "command_defs", None) or [])
-        if not commands:
-            return False
-        for command in commands:
-            await robot.send_routine_command_via_cmd_topic(command)
-        return True
-    return False
 
 
 class PrimeZoneCleanButton(IRobotEntity, ButtonEntity):
@@ -766,3 +796,98 @@ class PrimeZoneCleanButton(IRobotEntity, ButtonEntity):
             self.hass, self._config_entry, "zone_button",
             lambda: backend.clean_segments([segment_id]),
         )
+
+
+#: The done button's name beside each named part sensor's (4.8-11).
+_PART_DONE_KEYS: dict[str, str] = {
+    "prime_part_battery": "part_done_battery",
+    "prime_part_cliff_sensors": "part_done_cliff_sensors",
+    "prime_part_dirt_bag": "part_done_dirt_bag",
+    "prime_part_dock_washing_system": "part_done_dock_washing_system",
+    "prime_part_edge_brush": "part_done_edge_brush",
+    "prime_part_filter": "part_done_filter",
+    "prime_part_mop_pads": "part_done_mop_pads",
+    "prime_part_mop_washing_system": "part_done_mop_washing_system",
+    "prime_part_multi_surface_brush": "part_done_multi_surface_brush",
+    "prime_part_pad_wash_cleaning": "part_done_pad_wash_cleaning",
+    "prime_part_pad_wash_replacement": "part_done_pad_wash_replacement",
+}
+
+
+class PrimePartDoneButton(IRobotEntity, ButtonEntity):
+    """Mark one Prime consumable done, as its Classic counterpart's
+    reset button does (4.8-11).
+
+    One per part the robot reports, beside its part sensor and named
+    like it. Pressing it marks the part's maintenance entry done through
+    the same path as the to-do list and `maintenance_done`, so iRobot's
+    counter is reset the way the app resets it.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, blid: str, part_id: str, config_entry: RoombaConfigEntry) -> None:
+        super().__init__(None, blid, config_entry)
+        self._part_id = part_id
+        known = _PART_DONE_KEYS.get(_KNOWN_PARTS.get(part_id, ""))
+        if known is not None:
+            self._attr_translation_key = known
+        else:
+            self._attr_translation_key = "part_done"
+            self._attr_translation_placeholders = {"part": part_id}
+        # Not `_prime_part_`: the part sensors sweep that prefix.
+        self._attr_unique_id = f"{self.robot_unique_id}_part_done_{part_id}"
+
+    async def async_press(self) -> None:
+        tracker = getattr(self._config_entry.runtime_data, "maintenance", None)
+        item = tracker.item_for_part(self._part_id) if tracker is not None else None
+        if tracker is None or item is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="cloud_part_unknown",
+                translation_placeholders={"part": self._part_id},
+            )
+        await tracker.async_done(item.id, via="button")
+
+
+@callback
+def async_add_prime_part_buttons(
+    config_entry: RoombaConfigEntry,
+    async_add_entities: Callable[..., None],
+    hass: Any = None,
+) -> None:
+    """A done button for each consumable part, now and as they appear,
+    as the part sensors are made (sensor.py). Not for a part the robot
+    says its dock cannot have, which the list leaves out too; and the
+    button of a part the robot stopped reporting goes (review 4.8, C8)."""
+    data = config_entry.runtime_data
+    coordinator = getattr(data, "prime_parts_coordinator", None)
+    if coordinator is None:
+        return
+    known: set[str] = set()
+
+    @callback
+    def _add_new() -> None:
+        parts = coordinator.data or {}
+        absent = parts_the_robot_cannot_have(config_entry)
+        live = [pid for pid in sorted(parts) if str(pid) not in absent]
+        new = [pid for pid in live if pid not in known]
+        if not new:
+            return
+        known.update(new)
+        async_add_entities(
+            PrimePartDoneButton(data.blid, pid, config_entry) for pid in new
+        )
+        # Swept when parts are added, as the part sensors are: an answer
+        # that misses a part once must not cost it its button. One swept
+        # is made again when its part is back (review of 1706010, F3).
+        if hass is not None:
+            robot_uid = f"roomba_plus_{data.blid}"
+            async_remove_stale_entities(
+                hass, config_entry, prefix="_part_done_",
+                live_unique_ids={f"{robot_uid}_part_done_{pid}" for pid in live},
+            )
+            known.intersection_update(live)
+
+    _add_new()
+    config_entry.async_on_unload(coordinator.async_add_listener(_add_new))

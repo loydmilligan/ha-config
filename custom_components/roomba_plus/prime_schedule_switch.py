@@ -42,6 +42,8 @@ from homeassistant.components.switch import SwitchEntity
 
 from .entity import IRobotEntity
 from .structural_failures import record_failure, record_success
+from .robot_log import robot_logger
+from .prime_rest import prime_rest
 
 if TYPE_CHECKING:
     from .models import RoombaConfigEntry
@@ -63,13 +65,18 @@ _LOGGER = logging.getLogger(__name__)
 #:
 #: Keyed per container rather than one global lock: two containers have
 #: no shared state to lose, and serialising them would make a
-#: multi-container account slower for no reason. Keyed by entry_id so a
-#: second robot never waits on the first.
-_CONTAINER_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+#: multi-container account slower for no reason.
+#:
+#: NOT PER ROBOT (4.8.3, review P3). The containers are the household's:
+#: two robots in one household write the same ones, and keyed by entry
+#: their switches, calendars and presence pauses did not wait on each
+#: other. `entry_id` stays in the signature; the container decides.
+_CONTAINER_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def _container_lock(entry_id: str, container_id: str) -> asyncio.Lock:
-    return _CONTAINER_LOCKS.setdefault((entry_id, container_id), asyncio.Lock())
+    del entry_id  # the container is the household's, see above
+    return _CONTAINER_LOCKS.setdefault(container_id, asyncio.Lock())
 
 
 async def async_read_schedule_containers(
@@ -111,13 +118,13 @@ async def async_read_schedule_containers(
     every bug this feature has had.
     """
     data = config_entry.runtime_data
-    robot = getattr(data, "prime_robot", None)
+    rest = prime_rest(data)
     household_id = getattr(data, "prime_household_id", None)
-    if robot is None or not household_id:
+    if rest is None or not household_id:
         return None
 
     try:
-        response = await robot.get_schedules(household_id)
+        response = await rest.get_schedules(household_id)
         record_success("schedule read")
     except Exception:  # noqa: BLE001
         record_failure("schedule read", "get_schedules()")
@@ -595,9 +602,9 @@ class PrimeScheduleSwitch(IRobotEntity, SwitchEntity):
         from dataclasses import replace  # noqa: PLC0415
 
         data = self._config_entry.runtime_data
-        robot = data.prime_robot
+        rest = prime_rest(data)
         household_id = data.prime_household_id
-        if robot is None or not household_id:
+        if rest is None or not household_id:
             return
 
         # THE READ AND THE WRITE MUST NOT BE SEPARATED. See
@@ -607,17 +614,17 @@ class PrimeScheduleSwitch(IRobotEntity, SwitchEntity):
         async with _container_lock(
             self._config_entry.entry_id, self._container_id
         ):
-            await self._async_set_enabled_locked(robot, household_id, enabled, replace)
+            await self._async_set_enabled_locked(rest, household_id, enabled, replace)
 
     async def _async_set_enabled_locked(
-        self, robot: Any, household_id: str, enabled: bool, replace: Any
+        self, rest: Any, household_id: str, enabled: bool, replace: Any
     ) -> None:
         containers = await async_read_schedule_containers(self._config_entry)
         if containers is None:
             # Never write a container list built from a read that failed:
             # update_schedules() replaces the whole list, so a partial or
             # stale one deletes schedules.
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._config_entry).warning(
                 "roomba_plus: could not read schedules before writing -- "
                 "schedule %s not changed", self._schedule_id,
             )
@@ -647,13 +654,13 @@ class PrimeScheduleSwitch(IRobotEntity, SwitchEntity):
                 # Deleted in the app since this switch was created.
                 # Writing the list back unchanged would be pointless, and
                 # writing without it would delete it a second time.
-                _LOGGER.warning(
+                robot_logger(_LOGGER, self._config_entry).warning(
                     "roomba_plus: schedule %s no longer exists on the robot",
                     self._schedule_id,
                 )
                 return
 
-            await robot.update_schedules(household_id, container_id, updated)
+            await rest.update_schedules(household_id, container_id, updated)
             self._attr_is_on = enabled
             self.async_write_ha_state()
             return

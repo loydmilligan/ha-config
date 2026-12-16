@@ -121,12 +121,13 @@ PRIME_PLATFORMS: Final[list[Platform]] = [
 #: rather than inline so it stays in step with manifest.json.
 ISSUE_TRACKER_URL: Final = "https://github.com/johnnyh1975/ha_roomba_plus/issues"
 
-#: The troubleshooting guide. The library-conflict abort links to it: the
+#: The troubleshooting page about installing (4.8-6 split the guide by
+#: area). The library-conflict abort links to it: the
 #: way out when the built-in Roomba integration keeps loading roombapy 1.x
 #: (its discovery does that even with no entry of its own) takes two files
 #: and their caveats, which do not fit in a setup dialog.
 TROUBLESHOOTING_URL: Final = (
-    "https://github.com/johnnyh1975/ha_roomba_plus/blob/main/docs/TROUBLESHOOTING.md"
+    "https://github.com/johnnyh1975/ha_roomba_plus/blob/main/docs/troubleshooting/installing.md"
 )
 
 CONF_IROBOT_USERNAME: Final = "irobot_username"
@@ -313,6 +314,11 @@ EVENT_MISSION_STARTED: Final = f"{DOMAIN}_mission_started"
 #: default: it only acts when nothing explains the refusal, and only once.
 CONF_RESEND_SWALLOWED: Final = "resend_swallowed_command"
 DEFAULT_RESEND_SWALLOWED: Final = True
+#: Fetch the obstacle image review after each mission (4.7.0b15, #271,
+#: obstacle_review.py). Off: offered only to a Classic robot with a camera
+#: and an iRobot account.
+CONF_OBSTACLE_REVIEW: Final = "obstacle_review"
+DEFAULT_OBSTACLE_REVIEW: Final = False
 #: Minutes a robot may stand paused before Roomba+ sends it home (4.6.0,
 #: B15, pause_timeout.py). 0 is off, the default.
 CONF_PAUSE_TIMEOUT_MIN: Final = "pause_timeout_minutes"
@@ -999,6 +1005,19 @@ DEFAULT_CLEAN_DELAY_MIN: Final = 0         # minutes
 # once given genuine millimetres.
 POSE_POINT_CM_TO_MM: Final = 10.0
 
+#: The `frame` attribute of the coverage map, the rooms map and the
+#: tracker (4.8, card I18): which millimetres a point or a picture is in.
+#: FRAME_POSE is the robot's own, axes as the maps draw them, and the
+#: rooms map's once it is aligned; FRAME_CLOUD_MAP is the cloud map's
+#: own, the rooms map's before that.
+FRAME_POSE: Final = "pose"
+
+#: Fired when the map pictures should be fetched again: after a mission
+#: end, and since 4.8 after areas are named or hidden (the rooms map of a
+#: 900 series draws them, card I24).
+SIGNAL_MAP_IMAGES_UPDATED: Final = "roomba_plus_coverage_updated_{}"
+FRAME_CLOUD_MAP: Final = "cloud_map"
+
 # ── ROOM-SEG Stage 6 — relocated from zone_store.py (deleted) ────────────────
 # Used by image.py's SMART-tier door-marker detection (inline gap-distance
 # check on the raw pose trajectory, independent of EPHEMERAL's RoomSegStore
@@ -1014,6 +1033,7 @@ SERVICE_CLEAN_OVERDUE_ROOMS: Final = "clean_overdue_rooms"  # v3.3.0 ROOM-SCHED
 SERVICE_AUTO_CLEAN_DIRTY_ROOMS: Final = "auto_clean_dirty_rooms"  # v3.3.0 SMART-ORDER
 SERVICE_EXPLAIN_MISSION: Final = "explain_mission"  # v3.2.0 ANOMALY-EXPLAIN
 SERVICE_RETRY_MISSED_ROOMS: Final = "retry_missed_rooms"  # 4.6.0, A5
+SERVICE_EXCLUDE_MISSION_FROM_LEARNING: Final = "exclude_mission_from_learning"
 #: 4.6.0, B6 and B8 -- response actions (mission_queries.py).
 SERVICE_GET_ROOMS: Final = "get_rooms"
 SERVICE_GET_MISSIONS: Final = "get_missions"
@@ -1022,6 +1042,10 @@ SERVICE_PLAN_CLEAN: Final = "plan_clean"
 SERVICE_DEBUG_CAPTURE_START: Final = "debug_capture_start"  # 4.6.0, A1
 SERVICE_DEBUG_CAPTURE_STOP: Final = "debug_capture_stop"
 SERVICE_DEBUG_CAPTURE_GET: Final = "debug_capture_get"
+#: 4.7.0 -- a mission recorded for replay as a test (mission_recorder.py).
+SERVICE_MISSION_RECORDING_START: Final = "mission_recording_start"
+SERVICE_MISSION_RECORDING_STOP: Final = "mission_recording_stop"
+SERVICE_MISSION_RECORDING_GET: Final = "mission_recording_get"
 SERVICE_CREATE_BACKUP: Final = "create_backup"  # v3.5.0 FULL-BACKUP
 SERVICE_RESTORE_BACKUP: Final = "restore_backup"  # v3.5.0 FULL-BACKUP
 
@@ -1115,6 +1139,9 @@ class RobotProfile:
 ROBOT_PROFILES: Final[dict[str, RobotProfile]] = {
     # key = first character of SKU (case-insensitive), matching iRobot SKU convention
     "6": RobotProfile(
+        # estCap is read as mAh (scale 1.0), as on every series but the
+        # 900. Unchecked: the 600s seen so far send no bbchg3 at all, so
+        # nobody has seen a 600's estCap. Reached since 4.7 (R6 SKUs).
         name="600-series",
         battery_mah=1800, battery_chemistry="nimh", battery_voltage=14.4,
         battery_cycles_eol=400,
@@ -1221,11 +1248,14 @@ def get_robot_profile(
 
     Matches on the first character of the SKU (case-insensitive):
         "i755840"  → ROBOT_PROFILES["i"]   (i-series)
-        "R980040"  → ROBOT_PROFILES["9"]   (900-series, note: "R" is not "9"!)
+        "R980040"  → ROBOT_PROFILES["9"]   (900-series)
+        "R675020"  → ROBOT_PROFILES["6"]   (600-series)
         "s955840"  → ROBOT_PROFILES["s"]   (s9-series)
 
-    Note: some iRobot SKUs start with "R" for 900-series (e.g. "R980040").
-    These are handled by the "r" → "9" alias below.
+    "R" IS NO SERIES OF ITS OWN: the digit after it is. R98/R96 are
+    900s, R6 is the 600 series, and any other "R" SKU (R111840, a
+    100-series robot) has no profile. Before 4.7 every "R" SKU read as a
+    900, so a 675, a 694 or a 617 got 3300 mAh and the 900's intervals.
 
     battery_type — when provided (from the live MQTT ``batteryType`` field),
     overrides the profile's default ``battery_chemistry``.  This matters for
@@ -1243,9 +1273,9 @@ def get_robot_profile(
     if not sku:
         return None
     prefix = sku[0].lower()
-    # "r" prefix used on some 900-series SKUs (R980040, R960040)
     if prefix == "r":
-        prefix = "9"
+        series = sku[1:2]
+        prefix = series if series in ("6", "9") else ""
     profile = ROBOT_PROFILES.get(prefix)
     if profile is None:
         # APK-CONFIG-VERIFY — distinguish "real iRobot SKU family we just
@@ -1286,18 +1316,10 @@ def maintenance_profile_hours(sku: str | None) -> dict[str, int]:
     Empty for an SKU without a profile -- the global defaults answer
     then. A 0 in the profile (no such part on the series) is left out
     for the same reason.
-
-    "R6" IS THE 600-SERIES HERE. `get_robot_profile()` reads every "R"
-    SKU as a 900, which a 675 (R675020) is not; that mapping stays as it
-    is for the battery figures, where nobody has checked a 600's estCap
-    scale, but the parts of a 600 are the 600's.
     """
     if not isinstance(sku, str) or not sku:
         return {}
-    if sku[:2].lower() == "r6":
-        profile: RobotProfile | None = ROBOT_PROFILES["6"]
-    else:
-        profile = get_robot_profile(sku)
+    profile = get_robot_profile(sku)
     if profile is None:
         return {}
     hours = {
@@ -1499,6 +1521,44 @@ DOCK_TASK_PHASES: Final[frozenset[str]] = frozenset(
 # phases never used for inter-room signalling and always confirm immediately.
 ROOM_TRANSITION_CANDIDATE_PHASES: Final[frozenset[str]] = frozenset({"charge", "hmPostMsn"})
 
+# ── PHASE SETS LIVE HERE (4.7-4) ────────────────────────────────────────────
+# Until 4.7 several modules kept their own, two of them under the same
+# name with different contents (`_ON_DOCK_PHASES` was {charge, evac} in
+# button.py and {charge} in image.py). Each set now has one name that
+# says which question it answers.
+
+#: Standing on the dock: charging, or the Clean Base emptying the bin.
+DOCKED_PHASES: Final[frozenset[str]] = frozenset({"charge", "evac"})
+#: Charging between missions -- docked and not emptying.
+CHARGING_PHASES: Final[frozenset[str]] = frozenset({"charge"})
+#: The robot says the mission is over although its cycle may still be set.
+MISSION_STOPPED_PHASES: Final[frozenset[str]] = frozenset({"stop", "cancelled", ""})
+#: Every phase the mission course accepts as an end: MISSION_END_PHASES
+#: plus `completed` and `cancelled`, valid end states on some firmware.
+ANY_MISSION_END_PHASES: Final[frozenset[str]] = MISSION_END_PHASES | {"completed", "cancelled"}
+#: Driving to the dock rather than into a room. @willfanguy's i4, sent
+#: home from the Laundry Room, showed the Guest Bedroom.
+DRIVE_HOME_PHASES: Final[frozenset[str]] = frozenset({"hmUsrDock", "hmMidMsn", "hmPostMsn"})
+#: Moving about, where "where exactly" is the question: cleaning, driving
+#: home (mid-mission, at the end, sent by the user) and stuck. Not
+#: `charge` or `evac`: the robot is in its dock.
+#: NO REAL STEP BETWEEN TWO POSITIONS IS THIS LONG. A robot covers about
+#: 0.7 m between two requested positions and about half a metre between
+#: two shadow poses; a step of 3 m is a jump: a relocalisation, a frame
+#: the robot restarted, or a gap long enough to lose continuity. The
+#: cleaning map breaks its line here (map_renderer, the ceiling of the
+#: time-scaled step), and the requested-position stream recognises the
+#: jump into and out of a robot's own frame by it (live_position, #271).
+#: One number for both, so they cannot drift apart.
+MAX_PLAUSIBLE_STEP_MM: Final = 3000.0
+
+MOVING_PHASES: Final[frozenset[str]] = frozenset(
+    {"run", "hmMidMsn", "hmPostMsn", "hmUsrDock", "stuck"}
+)
+#: Cleaning in the narrow sense: the MQTT-stale sensor expects messages
+#: only while the robot runs.
+RUNNING_PHASES: Final[frozenset[str]] = frozenset({"run"})
+
 #: WHAT A `room` EVENT'S `status` MEANS — Classic, Stufe A (lewis and ruby
 #: firmware, byte-identical where compared; established over four research
 #: rounds for 4.2.11). The wire value IS the firmware's TimelineAreaStatus,
@@ -1585,43 +1645,6 @@ ROOM_EVENT_CLOSED_AT_END_STATUSES: Final[frozenset[int]] = (
 ROOM_EVENT_PASS_DONE_STATUSES: Final[frozenset[int]] = frozenset({0, 1})
 
 
-def recovered_after_stuck(events: Any, stuck_at: Any) -> bool:
-    """Did a mission carry on after its stuck event, by its timeline?
-
-    Two signals, each counted only AFTER `stuck_at` (Unix seconds,
-    compared with the events' own timestamps): a pass the robot finished
-    (status 0 or 1), or a `travel` to the dock -- how a mission ends when
-    the robot drove home rather than being freed by hand or giving up.
-    Either is enough. Status 5 and 6 do not count: the firmware closes
-    them at mission end, which says the mission stopped, not that the
-    robot worked on. False for no stuck time or no events.
-    """
-    try:
-        stuck = float(stuck_at)
-    except (TypeError, ValueError):
-        return False
-    if not stuck or not isinstance(events, list):
-        return False
-
-    def _after(ev: dict[str, Any]) -> bool:
-        # A room event carries its start (`ts`) and its end (`ets`); the
-        # end is what must come after the stuck. A travel event has `ts`.
-        when = ev.get("ets") or ev.get("ts")
-        try:
-            return when is not None and float(when) > stuck
-        except (TypeError, ValueError):
-            return False
-
-    for ev in events:
-        if not isinstance(ev, dict) or not _after(ev):
-            continue
-        if ev.get("type") == "room" and (
-            (ev.get("room") or {}).get("status") in ROOM_EVENT_PASS_DONE_STATUSES
-        ):
-            return True
-        if ev.get("type") == "travel" and (ev.get("travel") or {}).get("dest") == "dock":
-            return True
-    return False
 
 
 #: A record's `rooms_source` while its rooms are a guess waiting for the
@@ -1652,103 +1675,12 @@ ROOMS_AWAITING_CLOUD_MAX_SEC: Final[int] = 24 * 3600
 MIN_CLEANED_ROOM_SHARE: Final[float] = 0.10
 
 
-def fin_events_in_order(timeline: object) -> list[dict[str, Any]]:
-    """A mission timeline's `finEvents`, OLDEST FIRST.
-
-    THE CLOUD SENDS THEM NEWEST FIRST. Both captures there are -- an i3+
-    (tests/fixtures/irobot_missionhistory_i3plus.json) and a Braava m6
-    (@ScenicSystemsLLC, 28 Sep 2026) -- list the last event first; the
-    Braava's are ordered by `ets`, so not even strictly by `ts`. Every
-    reader that walked the list as a sequence got the mission backwards:
-    rooms listed last-cleaned first, and time per room computed from
-    negative gaps, which it then threw away.
-
-    Sorted by `ts`, stably. Events without a numeric `ts` keep their
-    relative order after the rest; anything that is not an object is
-    dropped.
-    """
-    if not isinstance(timeline, dict):
-        return []
-    events = [ev for ev in timeline.get("finEvents") or [] if isinstance(ev, dict)]
-
-    def _key(ev: dict[str, Any]) -> tuple[int, float]:
-        ts = ev.get("ts")
-        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
-            return (1, 0.0)
-        return (0, float(ts))
-
-    return sorted(events, key=_key)
 
 
-def room_event_covered_share(room: object) -> float | None:
-    """The share of the room's floor this event covered, 0.0-1.0, or
-    None when the event carries no area figures.
-
-    `totalArea` (the union over all passes) when present -- the firmware
-    writes it only from the second pass on -- else `passArea`, which for
-    one pass is the same thing. `area` is the room's size.
-    """
-    if not isinstance(room, dict):
-        return None
-    covered = _number(room.get("totalArea"))
-    if covered is None:
-        covered = _number(room.get("passArea"))
-    area = _number(room.get("area"))
-    if covered is None or area is None or area <= 0:
-        return None
-    return min(1.0, max(0.0, covered / area))
 
 
-def _number(value: object) -> float | None:
-    """A JSON number as float; None for anything else, booleans included."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
 
 
-def room_event_was_cleaned(room: object) -> bool:
-    """Whether a `room` event says the robot cleaned in that room.
-
-    For ROOM HISTORY — "when was this room last cleaned". A completed
-    pass counts (status 0 or 1, ROOM_EVENT_PASS_DONE_STATUSES); so does
-    any event with cleaned floor (`passArea > 0`) — a room force-closed
-    at mission end (5, 6) or where the robot was picked up (4) was still
-    cleaned as far as it got, and the iRobot app shows it as cleaned.
-
-    One step stricter than the app, on purpose: an event with no cleaned
-    area and no finished status does not count. Skipped regions — the
-    user's `skip` command and the area clean's own "Skipping region" —
-    ARRIVE AS ROOM EVENTS, through `send_timeline_notification` with
-    their own status; the app has no "skip" event type. The firmware
-    writes `passArea` only when it has coverage data for the room
-    (`end_given_room_or_zone_event`); a region it never drove has none,
-    so all area fields are absent and it cannot slip in here. A pass is
-    done means it has coverage data, so a done pass on status 1 counts.
-    `status` is optional in the schema; an event without one counts by
-    its area.
-
-    NOT for the end gate or for learned figures — see
-    ROOM_EVENT_DONE_STATUSES.
-
-    AND NOT A ROOM THE ROBOT ONLY REACHED INTO (4.2.15). An event whose
-    covered share is below MIN_CLEANED_ROOM_SHARE does not count, even
-    with a finished status: the cloud reports a room behind a closed
-    door as finished when the robot cleaned its doorway strip. An event
-    without area figures is judged as before.
-    """
-    if not isinstance(room, dict):
-        return False
-    share = room_event_covered_share(room)
-    if share is not None and share < MIN_CLEANED_ROOM_SHARE:
-        return False
-    if room.get("status") in ROOM_EVENT_PASS_DONE_STATUSES:
-        return True
-    pass_area = room.get("passArea")
-    return (
-        isinstance(pass_area, (int, float))
-        and not isinstance(pass_area, bool)
-        and pass_area > 0
-    )
 # Number of consecutive "looks like a genuine end" messages required on an
 # ambiguous phase before committing to end-of-mission processing.
 END_SIGNAL_DEBOUNCE_COUNT: Final[int] = 2
@@ -2235,6 +2167,91 @@ OWN_ERROR_SOURCES: Final[dict[int, str]] = {
     121: "C 26166, P 10622",
 }
 
+#: OURS WHERE THE APP SENDS YOU TO A GUIDE (4.8, Card I25). For these
+#: codes the robot's own app says what is wrong in its title but leaves
+#: the rest to a guide, a "Learn more" or a help article in the app --
+#: "Follow our step-by-step guide to see how to clean the two green
+#: brushes", which Home Assistant does not have. The description and
+#: what to do are ours, written for this project from iRobot's help page
+#: for the code (`GUIDE_ERROR_SOURCES`); the LABEL STAYS THE APP'S, so a
+#: sensor showing it keeps its state.
+#:
+#: Only where the robot's own text, in English, still points to a guide
+#: (`_GUIDE_MARKERS`): a Roomba 69x's error 2 says what to do and keeps
+#: it. Keyed by generation, because the two apps give numbers different
+#: meanings. Translations in error_translations.py.
+GUIDE_ERROR_CATALOGUE: Final[dict[str, dict[int, dict[str, str]]]] = {
+    "classic": {
+        2: {
+            "description": "The brushes cannot turn, usually because hair or debris is wound around them or their ends.",
+            "action": "Take out the brushes and remove hair and debris from them, their end caps and bearings. Put them back and start again. If the error returns after cleaning, the brushes may need replacing.",
+        },
+        36: {
+            "description": "The bin was not emptied completely into the Clean Base, or dust on the bin full sensors makes the bin read as full.",
+            "action": "Empty the bin and clean the filter. Clear any debris from the opening between the bin full sensors and from behind it, where the bin sits. Wipe the sensors on the robot and the sensor windows on both sides of the bin, inside and out, with a soft, dry cloth. Scrub tarnished charging contacts with a melamine sponge or damp cloth. If the error keeps returning, contact iRobot support.",
+        },
+        76: {
+            "description": "The robot could not install a software update and needs a restart.",
+            "action": "Restart the robot; its manual gives the button sequence for your model. If the error returns, contact iRobot support.",
+        },
+        278: {
+            "description": "The cleaning head fitted is not one this robot can use. Nothing is damaged.",
+            "action": "Fit the cleaning head made for this robot model.",
+        },
+        1019: {
+            "description": "The cleaning head fitted is not one this robot can use. Nothing is damaged.",
+            "action": "Fit the cleaning head made for this robot model.",
+        },
+        # Dock codes (the Classic app's dock texts, a Combo on its base).
+        457: {
+            "description": "The dock cannot refill the robot, often because the charging contacts are dirty.",
+            "action": "Unplug the dock for 60 seconds. Clean the metal charging contacts on the robot and the dock with a slightly damp melamine sponge or cloth until they shine, then plug the dock in and put the robot back.",
+        },
+        502: {
+            "description": "The robot does not charge properly on its dock, often because the charging contacts are dirty.",
+            "action": "Unplug the dock for 60 seconds. Clean the metal charging contacts on the robot and the dock with a slightly damp melamine sponge or cloth until they shine, then plug the dock in and put the robot back.",
+        },
+    },
+    "prime": {
+        44: {
+            "description": "The pump that wets the pad may not start when a vacuum-and-mop job begins.",
+            "action": "Restart the robot off the dock: hold the power button for 10 seconds, then for 3 seconds to switch it on. If the error returns, take out the bin, clean the metal contacts on the bin and the robot, check that both contacts on the robot sit at the same height, and put the bin back until both latches click. Contact iRobot support if it persists.",
+        },
+        360: {
+            "description": "The robot cannot communicate with its dock, so the dock does not empty the bin.",
+            "action": "Check that the dock has power. Wipe the docking sensor window on the dock and the robot's bumper with a clean, dry cloth, and clean the charging contacts on both. Then send the robot home from about 2.5 m away; restart it if the error persists.",
+        },
+    },
+}
+
+#: Where each of them comes from: "C"/"P" pages as in OWN_ERROR_SOURCES;
+#: a flow is the app's own step-by-step guide
+#: (claude/APK_ANLEITUNGEN_CLASSIC.md). 278 and 1019 have no help page;
+#: their app text names the part and the remedy, only the how is the
+#: guide's. Left to the app, for want of a source: the Classic dock's 452
+#: (tank sensor), Prime 3310 (the app's own reconnect steps); Classic
+#: 1008 says what to do before its "Learn more".
+GUIDE_ERROR_SOURCES: Final[dict[tuple[str, int], str]] = {
+    ("classic", 2): "C 8957, Classic app flow for 2",
+    ("classic", 36): "C 8973, C 8994, Classic app flow for 36 and 216",
+    ("classic", 76): "C 28311, the Classic app's text (restart)",
+    ("classic", 278): "the Classic app's text (the part, nothing damaged)",
+    ("classic", 1019): "the Classic app's text (the part, nothing damaged)",
+    ("classic", 457): "C 19562, C 26166, P 40457 (contacts), Classic app flow for the contacts",
+    ("classic", 502): "C 19562, C 26166, Classic app flow for the contacts",
+    ("prime", 44): "P 10544",
+    ("prime", 360): "P 40360",
+}
+
+#: What in the app's English text sends the reader to a guide.
+_GUIDE_MARKERS: Final = (
+    "step-by-step guide",
+    "learn more",
+    "show me how",
+    "help article",
+    "troubleshooting steps",
+)
+
 #: Where a text came from, as `source` on every entry.
 SOURCE_CLASSIC_APP: Final = "classic_app"
 SOURCE_PRIME_APP: Final = "prime_app"
@@ -2253,6 +2270,28 @@ def _own_entry(code: int, language: str) -> dict[str, str]:
 
     localised = ERROR_CATALOGUE_TRANSLATIONS.get(language, {}).get(code, {})
     entry = {key: localised.get(key) or value for key, value in base.items()}
+    entry["source"] = SOURCE_ROOMBA_PLUS
+    return entry
+
+
+def _guide_entry(
+    app: dict[str, str],
+    generation: str,
+    code: int,
+    language: str,
+    english: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """The app's label with our description and action, for a code whose
+    app text points to a guide (`GUIDE_ERROR_CATALOGUE`); {} otherwise."""
+    ours = GUIDE_ERROR_CATALOGUE[generation].get(code)
+    content = str((english or {}).get("content") or "").lower()
+    if not app or ours is None or not any(m in content for m in _GUIDE_MARKERS):
+        return {}
+    from .error_translations import GUIDE_ERROR_TRANSLATIONS
+
+    localised = GUIDE_ERROR_TRANSLATIONS.get(language, {}).get((generation, code), {})
+    entry = {"label": app["label"]}
+    entry.update({key: localised.get(key) or value for key, value in ours.items()})
     entry["source"] = SOURCE_ROOMBA_PLUS
     return entry
 
@@ -2279,11 +2318,14 @@ def get_localized_error_entry(
     """`label`, `description` (and `action` for our own) of an error code.
 
     WHOSE TEXT, IN THIS ORDER:
-      Classic: ours (101-121) -> the Classic app's (`sku` picks the 69x and
+      Classic: ours (101-121) -> the Classic app's label with our text
+               where the app's points to a guide (`GUIDE_ERROR_CATALOGUE`)
+               -> the Classic app's (`sku` picks the 69x and
                Essential wordings, `clean_base` 36's) -> its dock text, for
                a dock code in the error field (450-509, never observed) ->
                the Prime app's.
-      Prime:   the Prime app's -> ours -> the Classic app's.
+      Prime:   the Prime app's -> ours -> the Classic app's, each app's
+               with our text where it points to a guide.
     `source` says which. The other app answers only where the robot's own
     has no entry: 110 codes on Prime (none of them 2, 6, 47, 106 or 228,
     the numbers the two apps give different meanings, which Prime's own
@@ -2309,19 +2351,34 @@ def get_localized_error_entry(
         return {}
     lang = _short_language(language)
     if prime:
+        app = _app_entry(vendor_error(number, lang), SOURCE_PRIME_APP)
+        # The Classic app answers a code the Prime app lacks (76, 278 and
+        # 1019 among them), and its guide pointer is replaced there too
+        # (review 4.8.0b4, F4).
+        other = _app_entry(classic_vendor_error(number, lang), SOURCE_CLASSIC_APP)
         entry = (
-            _app_entry(vendor_error(number, lang), SOURCE_PRIME_APP)
+            _guide_entry(app, "prime", number, lang, vendor_error(number, "en"))
+            or app
             or _own_entry(number, lang)
-            or _app_entry(classic_vendor_error(number, lang), SOURCE_CLASSIC_APP)
+            or _guide_entry(other, "classic", number, lang, classic_vendor_error(number, "en"))
+            or other
         )
     else:
+        app = _app_entry(
+            classic_vendor_error(number, lang, sku=sku, clean_base=clean_base),
+            SOURCE_CLASSIC_APP,
+        )
+        dock = _app_entry(classic_dock_text(number, lang), SOURCE_CLASSIC_APP)
         entry = (
             _own_entry(number, lang)
-            or _app_entry(
-                classic_vendor_error(number, lang, sku=sku, clean_base=clean_base),
-                SOURCE_CLASSIC_APP,
+            or _guide_entry(
+                app, "classic", number, lang,
+                classic_vendor_error(number, "en", sku=sku, clean_base=clean_base),
             )
-            or _app_entry(classic_dock_text(number, lang), SOURCE_CLASSIC_APP)
+            or app
+            or _guide_entry(
+                dock, "classic", number, lang, classic_dock_text(number, "en"))
+            or dock
             or _app_entry(vendor_error(number, lang), SOURCE_PRIME_APP)
         )
     name = robot_name if isinstance(robot_name, str) and robot_name else "Roomba"
@@ -2653,6 +2710,7 @@ JOB_INITIATOR_LABELS: Final[dict[str, str]] = {
     # until 0.6.0 resolved it from app 3.2.0 -- and this table, checked
     # against the library's enum, followed.
     "google": "Google",
+    "matter": "Matter",  # Prime app 3.4.1
     "ifttt": "IFTTT",
     "iftttc": "IFTTT",
     "homey": "Homey",
@@ -2752,6 +2810,12 @@ JOB_INITIATOR_SLUGS: Final[dict[str, str]] = {
     "none": "none",
     "dockBtn": "dock_button",
     "alexa": "alexa",
+    # BOTH WERE MISSING (4.8): a start from Google Home showed "None"
+    # although the sensor has a `google` state, and the Prime app 3.4.1
+    # added `matter` for a start through a Matter controller (Apple
+    # Home, Google Home, Home Assistant's Matter integration).
+    "google": "google",
+    "matter": "matter",
     "siri": "siri",
     "ifttt": "ifttt",
     "iftttc": "ifttt",
@@ -2828,10 +2892,9 @@ ATTR_PAD_WETNESS: Final = "spray_amount"
 # Previously "Automatic"/"Eco"/"Performance" (Capital-Case) were both the
 # select's option/state value AND directly displayed — that's how the
 # select worked before translation_key was added, but it fails hassfest
-# validation. select.py's _select_carpet_boost() accepts the old Capital-Case
-# values too (case-insensitive match) so existing automations using
-# select.select_option with "Automatic" keep working — only the *displayed*
-# state value and the slugs in strings.json/translations changed.
+# validation. The Capital-Case values were meant to keep working in
+# select.select_option, but Home Assistant checks the option against the
+# list before the select sees it, so they were refused from 3.1.0 on.
 FAN_SPEED_AUTOMATIC: Final = "automatic"
 FAN_SPEED_ECO: Final = "eco"
 FAN_SPEED_PERFORMANCE: Final = "performance"
@@ -2917,7 +2980,8 @@ def has_pose(state: dict[str, Any]) -> bool:
 
     For "does a position actually exist", use `reports_local_pose()`.
     """
-    return bool((state.get("cap") or {}).get("pose", 0) >= 1)
+    pose = (state.get("cap") or {}).get("pose")
+    return isinstance(pose, int) and not isinstance(pose, bool) and pose >= 1
 
 
 #: Mission initiators that mean the robot was started from its own
@@ -2934,48 +2998,8 @@ ROBOT_SIDE_INITIATORS: Final[frozenset[str]] = frozenset({"manual", "dockBtn"})
 IN_MISSION_COMMANDS: Final[frozenset[str]] = frozenset({"pause", "resume", "skip"})
 
 
-def mission_command(last_command: Any, held: Any = None) -> Any:
-    """The command behind the running mission: `lastCommand`, or, when
-    that is one given inside the mission (IN_MISSION_COMMANDS), the
-    command before it, `held`. Without `held` (Home Assistant restarted
-    since the start), `lastCommand` as it is.
-    """
-    command = last_command if isinstance(last_command, dict) else {}
-    if command.get("command") in IN_MISSION_COMMANDS and isinstance(held, dict):
-        return held
-    return last_command
 
 
-def mission_command_regions(
-    mission: Any, last_command: Any, held: Any = None
-) -> list[Any]:
-    """The regions of the command behind the running mission, as far as
-    `lastCommand` can say -- empty for a start from the robot's buttons.
-
-    `lastCommand` IS THE ROBOT'S LAST COMMAND, NOT THE MISSION'S. A
-    mission started with the robot's CLEAN button names no rooms, yet
-    `lastCommand` can still hold the room or zone command that came
-    before it, either because the robot reports the running mission
-    before its new last command or because a button start is not a
-    command at all. @Hardy-196's 44-minute run from the button was
-    recorded as his zone "Couch", the zone command Roomba+ had sent
-    earlier (4.3.4).
-
-    The mission says who started it: `manual` and `dockBtn` are the
-    robot's own buttons (Roomba+ reports `localApp` on the same
-    firmware, the app `rmtApp`). Such a mission takes no regions from
-    `lastCommand`. Every other start is read as before.
-
-    A pause, resume or skip since the start is passed over for the
-    command before it, `held` (mission_command, 4.3.5).
-    """
-    mission = mission if isinstance(mission, dict) else {}
-    if mission.get("initiator") in ROBOT_SIDE_INITIATORS:
-        return []
-    command = mission_command(last_command, held)
-    command = command if isinstance(command, dict) else {}
-    regions = command.get("regions")
-    return list(regions) if isinstance(regions, list) else []
 
 
 #: What a mission was asked to clean (4.3.4): named rooms or zones, or
@@ -2985,24 +3009,6 @@ MISSION_SCOPE_ROOMS: Final = "rooms"
 MISSION_SCOPE_WHOLE_HOME: Final = "whole_home"
 
 
-def mission_scope(
-    can_target_rooms: bool, mission: Any, last_command: Any, held: Any = None
-) -> str:
-    """`rooms` when the running mission was sent to rooms or zones,
-    `whole_home` otherwise.
-
-    A robot that cannot target rooms (900- and 600-series) always cleans
-    the whole home. A Smart Map robot's mission is a room mission when its
-    own `cmd` names regions, or `lastCommand` does and may belong to it
-    (mission_command_regions).
-    """
-    if not can_target_rooms:
-        return MISSION_SCOPE_WHOLE_HOME
-    mission = mission if isinstance(mission, dict) else {}
-    own = (mission.get("cmd") or {}) if isinstance(mission.get("cmd"), dict) else {}
-    if own.get("regions") or mission_command_regions(mission, last_command, held):
-        return MISSION_SCOPE_ROOMS
-    return MISSION_SCOPE_WHOLE_HOME
 
 
 def reports_local_pose(state: dict[str, Any]) -> bool:
@@ -3188,23 +3194,73 @@ def is_braava(state: dict[str, Any]) -> bool:
 _CLEAN_BASE_STATES: Final = range(300, 400)
 
 
-def has_clean_base(state: dict[str, Any]) -> bool:
-    """Return True if a Clean Base dock is present and communicating.
+#: In a Classic robot's reported state, put there by Roomba+ and not by
+#: the robot: this entry's dock has once answered as a Clean Base
+#: (`clean_base_answers`). Kept per entry (capabilities.CapabilityStore).
+CLEAN_BASE_SEEN_KEY: Final = "_roomba_plus_clean_base_seen"
+
+
+def clean_base_answers(state: dict[str, Any]) -> bool:
+    """Whether the dock answers as a Clean Base in this state.
 
     A PLAIN CHARGING DOCK ALSO SENDS AN INTEGER `dock.state` (#249): a
     small charge state, no `fwVer`, and `clean_base_status` reading it
     as unknown. Any integer counted as a Clean Base, so such a robot got
     the Clean Base sensors and a bag reported due every ~29 hours of
     runtime for a bag it does not have. A Clean Base reports its state
-    in the 300s, which is what the status sensor reads too; the two now
-    agree.
+    in the 300s, which is what the status sensor reads too.
+
+    A KEY WITH NO VALUE IS NO EVIDENCE (#285, found by @azrael-229). A
+    plain dock can also send every key empty -- `fwVer`, `pn`, `state`
+    all null -- and the key alone counted as a Clean Base. A Clean Base
+    answers: a firmware version, a part number, or a state in the 300s.
     """
     dock = state.get("dock") or {}
+    if not isinstance(dock, dict):
+        return False
     dock_state = dock.get("state")
-    return "fwVer" in dock or (
+    return bool(dock.get("fwVer") or dock.get("pn")) or (
         isinstance(dock_state, int)
         and not isinstance(dock_state, bool)
         and dock_state in _CLEAN_BASE_STATES
+    )
+
+
+def dock_is_silent(state: dict[str, Any]) -> bool:
+    """Whether the dock reports itself known and nothing else.
+
+    `known: true` and every other value empty, `cap` included: a plain
+    dock's report (#285), and a Clean Base's while it says nothing.
+    """
+    dock = state.get("dock")
+    if not isinstance(dock, dict):
+        return False
+
+    def empty(value: Any) -> bool:
+        return value is None or (
+            isinstance(value, dict) and all(empty(v) for v in value.values())
+        )
+
+    return all(empty(v) for k, v in dock.items() if k != "known")
+
+
+def has_clean_base(state: dict[str, Any]) -> bool:
+    """Return True if a Clean Base dock is present.
+
+    It answers as one (`clean_base_answers`), or it is silent and has
+    answered as one before.
+
+    A CLEAN BASE FALLS SILENT TOO (after #285, a recording by
+    @chebedewel). Before a mission a J7+'s Clean Base reported every dock
+    value empty, word for word what a plain dock reports, and answered
+    only when the robot docked again. Home Assistant decides at its
+    start which entities exist: started in that silence, a Clean Base
+    lost its sensors and its bag. What tells the two apart is the past,
+    so a dock that has answered as a Clean Base stays one while it is
+    silent; a plain dock never answers.
+    """
+    return clean_base_answers(state) or (
+        state.get(CLEAN_BASE_SEEN_KEY) is True and dock_is_silent(state)
     )
 
 
@@ -3459,68 +3515,10 @@ PRIME_BLOCKING_FAULTS: Final[dict[int, frozenset[str]]] = {
 }
 
 
-def prime_blocking_faults(status: Any) -> dict[int, frozenset[str]]:
-    """The start-blocking faults currently reported, with what each still allows.
-
-    READS BOTH FIELDS. `error` carries a fault the robot hit; a readiness
-    REFUSAL leaves `error` at 0 and puts its reasons in `cond_not_ready`
-    instead. The four blocking codes can arrive either way, so checking
-    one of the two would miss the case the check exists for.
-
-    Returns an empty mapping when nothing blocks -- callers should treat
-    that as "no opinion", not as "everything is possible", because this
-    only knows about four codes out of a hundred and twelve.
-    """
-    if status is None:
-        return {}
-    codes: set[int] = set()
-    error = getattr(status, "error", None)
-    if isinstance(error, int) and error:
-        codes.add(error)
-    for reason in getattr(status, "cond_not_ready", None) or []:
-        if isinstance(reason, int):
-            codes.add(reason)
-        elif isinstance(reason, str) and reason.isdigit():
-            codes.add(int(reason))
-    return {c: PRIME_BLOCKING_FAULTS[c] for c in codes if c in PRIME_BLOCKING_FAULTS}
 
 
-#: What each operating mode needs of the robot, in the words of
-#: PRIME_BLOCKING_FAULTS (4.4.2). 256 is the app's other mop bit.
-_MODE_NEEDS: Final[dict[int, frozenset[str]]] = {
-    2: frozenset({"vacuum"}),
-    4: frozenset({"mop"}),
-    256: frozenset({"mop"}),
-    6: frozenset({"vacuum", "mop"}),
-    32: frozenset({"vacuum", "mop"}),
-    512: frozenset({"vacuum", "mop"}),
-}
 
 
-def prime_start_refusal(status: Any, modes: list[int | None]) -> list[int]:
-    """The faults that rule out starting in `modes`, or [] (4.4.2).
-
-    ONLY A START, AND ONLY WHAT THE FAULT ITSELF RULES OUT. The Prime
-    app refuses a mission start while one of the four codes is active
-    (`PadPlateMissionIntercept.blockFault`, 3.2.0). This is narrower:
-    mopping with the plate missing (290) is refused, vacuuming with it
-    missing is not. A mode of None -- a start that names none -- is
-    refused only where nothing is possible (286, the robot off the
-    floor).
-
-    NEVER FOR THE DOCK. The app greys out every dock control during a
-    task, so a drying cycle it started cannot be stopped; @chairstacker
-    called that the big drawback of its UI, and nothing here copies it.
-    """
-    blocking = prime_blocking_faults(status)
-    if not blocking:
-        return []
-    allowed = frozenset.intersection(*blocking.values())
-    for mode in modes or [None]:
-        need = _MODE_NEEDS.get(mode, frozenset()) if mode is not None else frozenset()
-        if (need and not need <= allowed) or (not need and not allowed):
-            return sorted(blocking)
-    return []
 
 
 #: FOUR CODES BLOCK A START, not three. `blockFault` (app 3.0.0) checks
@@ -3749,6 +3747,16 @@ def map_options_changed_signal(blid: str) -> str:
     return f"{DOMAIN}_map_options_changed_{blid}"
 
 
+def dock_recorded_signal(blid: str) -> str:
+    """Dispatcher signal: the dock was recorded where the robot stands.
+
+    Sent by the "Record dock here" button (@jamd-pt) after it moved the
+    dock on the shared renderer; the cleaning map draws the picture anew
+    and keeps the new place over a restart.
+    """
+    return f"{DOMAIN}_dock_recorded_{blid}"
+
+
 def maintenance_items_signal(blid: str) -> str:
     """The maintenance model recomputed its entries (4.5.0)."""
     return f"{DOMAIN}_maintenance_items_{blid}"
@@ -3771,6 +3779,33 @@ def maintenance_changed_signal(blid: str) -> str:
     return f"{DOMAIN}_maintenance_changed_{blid}"
 
 
+#: PRIME ENTITIES WITH A CLASSIC TWIN (4.8-5). A new registration gets
+#: the Classic id -- `sensor.<robot>_phase`, not `_prime_phase` -- so one
+#: automation, dashboard or blueprint fits both generations. The key is
+#: the part of the unique id after the robot's; the unique id, the name
+#: and the translation key stay. Entities registered before 4.8 keep the
+#: id they have; the `_prime_` ids go in 5.0.
+NEUTRAL_PRIME_KEYS: frozenset[str] = frozenset({
+    "prime_phase", "prime_error", "prime_readiness", "prime_firmware_version",
+    "prime_canceled_missions", "prime_failed_missions",
+    "prime_successful_missions", "prime_total_missions",
+    "prime_rooms_overdue", "prime_dock_tank_level", "prime_schedule",
+    "prime_child_lock", "prime_eco_charge",
+})
+
+
+
+def neutral_object_id(key: str) -> str:
+    """The object id a new registration of `key` gets (4.8-5)."""
+    return key.removeprefix("prime_") if key in NEUTRAL_PRIME_KEYS else key
+
+
+def prime_room_outlines_signal(blid: str) -> str:
+    """Dispatcher signal: the Prime rooms map read its room outlines
+    (4.8-9); the room area sensors re-read them."""
+    return f"{DOMAIN}_prime_room_outlines_{blid}"
+
+
 def mission_store_changed_signal(blid: str) -> str:
     """Dispatcher signal: this robot's mission records changed outside a
     robot message -- the cloud's data was merged in after a mission.
@@ -3783,14 +3818,3 @@ def mission_store_changed_signal(blid: str) -> str:
     return f"{DOMAIN}_mission_store_changed_{blid}"
 
 
-def error_is_stale(status: dict[str, object]) -> bool:
-    """Whether `cleanMissionStatus.error` is left over from a mission
-    that has ended: no cycle, and the robot at rest.
-
-    The firmware does not reset the error when the robot docks after a
-    failure. The error sensor and the vacuum's error attributes both use
-    this, so they agree; the vacuum's attributes carried such an error
-    while the sensor hid it (pointed out by @charchess)."""
-    return status.get("cycle", "") == "none" and status.get("phase", "") in (
-        "charge", "stop", "idle", ""
-    )

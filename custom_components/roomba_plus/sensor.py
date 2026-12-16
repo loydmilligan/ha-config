@@ -38,9 +38,9 @@ DEVICE-SPECIFIC (capability-gated)
 from __future__ import annotations
 
 from homeassistant.components.sensor import (
-    SensorDeviceClass,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    SensorDeviceClass,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
     SensorEntity,
-    SensorStateClass,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    SensorStateClass,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
 )
 from collections.abc import Callable
 from typing import Any
@@ -54,10 +54,10 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 # shared HA singleton modules, so patching a sub-attribute on them here
 # also affects the sensor_helpers.py code that actually calls them. Do not
 # remove as "unused" without checking test_repairs.py/test_sensor.py first.
-from homeassistant.helpers import issue_registry as ir  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-from homeassistant.util import dt as dt_util  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+from homeassistant.helpers import issue_registry as ir  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+from homeassistant.util import dt as dt_util  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
 
-from . import roomba_reported_state
+from .reported_state import roomba_reported_state
 from .entity_cleanup import async_remove_stale_entities
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
@@ -71,6 +71,7 @@ from .const import (
 from .prime_room_map import SIGNAL_PRIME_ROOM_NAMES
 from .entity import IRobotEntity
 from .maintenance_model import LEVEL_DUE, LEVEL_OVERDUE, LEVEL_SOON, LEVELS
+from .obstacle_review import RoombaObstacleReviewSensor
 from .models import ConnectionType, RoombaConfigEntry
 from .sensor_prime import (
     PrimeBatterySensor,
@@ -83,6 +84,7 @@ from .sensor_prime import (
     PrimeDetectedPadSensor,
     PrimeDockStatusSensor,
     PrimeErrorSensor,
+    PrimeNextCleanSensor,
     PrimePhaseSensor,
     PrimeReadinessSensor,
     PrimeFailedMissionsSensor,
@@ -106,45 +108,51 @@ from .sensor_prime import (
 from .prime_coordinator import add_prime_entities_when_available, prime_reported_state
 from .sensor_core import (
     RoombaSensor,
-    RoombaSensorDescription,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    RoombaSensorDescription,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
     SENSORS,
 )
 from .sensor_helpers import (
-    _area_cleaned_today,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _battery_age_days,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _battery_capacity_retention,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _completion_rate_30d,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _compute_integration_health,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _estimated_battery_eol,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _expire_minutes_remaining,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _health_band,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _integration_health_plain_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _last_error_code_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _last_mission_team_id,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mission_elapsed_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mission_store_last_started_at,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mission_store_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mop_behavior,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mop_clean_mode,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mop_tank_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _next_likely_clean_window,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _parse_netinfo_addr,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _phase_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _presence_opportunities,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _presence_utilisation,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _problem_zone_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_wifi_floor,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_wifi_quality_pct,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_wifi_stability,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _recharge_minutes_remaining,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _robot_health_plain_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _total_energy_consumed_kwh,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _ts_or_none,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    _area_cleaned_today,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _battery_age_days,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _battery_capacity_retention,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _completion_rate_30d,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _compute_integration_health,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _estimated_battery_eol,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _expire_minutes_remaining,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _health_band,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _integration_health_plain_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _last_error_code_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _last_mission_team_id,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mission_elapsed_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mission_store_last_started_at,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mission_store_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mop_behavior,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mop_clean_mode,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mop_tank_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _next_likely_clean_window,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _parse_netinfo_addr,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _phase_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _presence_opportunities,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _presence_utilisation,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _problem_zone_value,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_wifi_floor,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_wifi_quality_pct,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_wifi_stability,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _recharge_minutes_remaining,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _robot_health_plain_status,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _total_energy_consumed_kwh,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _ts_or_none,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+)
+from .sensor_prime_analytics import (
+    PrimeCleaningAnalytics30dSensor,
+    PrimeCleaningPerformanceSensor,
+    PrimeEventCounts30dSensor,
+    PrimeMissionsPerChargeSensor,
 )
 from .sensor_cloud import (
     CLOUD_HISTORY_SENSORS,
     CloudHistorySensor,
-    CloudHistorySensorDescription,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    CloudHistorySensorDescription,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
     RoombaCleaningAnalytics30dSensor,
     RoombaCleaningPerformanceSensor,
     RoombaEventCounts30dSensor,
@@ -154,21 +162,21 @@ from .sensor_cloud import (
     RoombaWifiChannelStabilitySensor,
     RoombaWifiHealthSensor,
     RoombaWifiLastChannelSensor,
-    _channel_to_band,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mh_sqft_to_m2,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mh_total_minutes,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _mh_total_missions,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_cleaning_speed,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_cleaning_speed_trend,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_cloud_last_error_attrs,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_cloud_last_error_code,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_cloud_last_error_time,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_completion_rate,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_dirt_density,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_dirt_events,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_evacuations,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_recharge_fraction,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _raw_recharges,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    _channel_to_band,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mh_sqft_to_m2,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mh_total_minutes,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _mh_total_missions,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_cleaning_speed,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_cleaning_speed_trend,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_cloud_last_error_attrs,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_cloud_last_error_code,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_cloud_last_error_time,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_completion_rate,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_dirt_density,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_dirt_events,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_evacuations,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_recharge_fraction,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _raw_recharges,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
 )
 from .sensor_rooms import (
     RoombaDirtCorrelationSensor,
@@ -186,11 +194,11 @@ from .sensor_rooms import (
     PrimeRoomsOverdueSensor,
     RoombaRoomsOverdueSensor,
     RoombaZoneSummarySensor,
-    _compute_room_time_estimates,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _get_planned_room_order,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _id_to_display_name,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _region_maps_for,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
-    _resolve_smart_tier_room_state,  # noqa: F401 — SENSOR-SPLIT facade re-export, see test_sensor_module_split.py
+    _compute_room_time_estimates,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _get_planned_room_order,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _id_to_display_name,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _region_maps_for,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
+    _resolve_smart_tier_room_state,  # noqa: F401 — SENSOR-SPLIT facade re-export, see tests/test_repo_shape_guards.py
 )
 from .sensor_areas import async_setup_area_sensors
 from .sensor_diagnostics import (
@@ -294,6 +302,9 @@ async def async_setup_entry(
             entities.append(PrimeDetectedPadSensor(data.blid, config_entry))
         if cap is None or cap.suction_lvl != 0:
             entities.append(PrimeSuctionLevelSensor(data.blid, config_entry))
+        # 4.8-10: Status – Next clean, from the schedules.
+        if getattr(data, "prime_schedule_coordinator", None) is not None:
+            entities.append(PrimeNextCleanSensor(data.blid, config_entry))
         # A PRESENT dock.cap WITHOUT the key means the dock cannot do
         # it -- which is different from having no dock.cap at all.
         #
@@ -689,6 +700,13 @@ async def async_setup_entry(
                         )
                     )
 
+    # THE OBSTACLE REVIEW (4.7.0b15, #271): only with its option on, and
+    # then with the checker setup made for it.
+    if data.obstacle_review is not None:
+        entities.append(
+            RoombaObstacleReviewSensor(roomba, blid, config_entry, data.obstacle_review)
+        )
+
     # v3.1.0 ROOM-SIZE — per-room floor area in m² from UMF polygons (SMART only).
     if data.umf_aligner is not None:
         entities.append(RoombaRoomAreasSensor(roomba, blid, config_entry))
@@ -754,6 +772,8 @@ _PRIME_MISSION_SENSOR_KEYS: frozenset[str] = frozenset({
     "next_likely_clean_window",
     "completion_rate_30d",
     "last_mission_area",
+    # 4.8-7: Prime records carry stuck results since 4.6.3.
+    "stuck_count_30d",
 })
 
 #: SHARED SENSORS FROM THE PRIME SHADOWS (4.6.0, parity inventory P1).
@@ -778,8 +798,8 @@ _PRIME_MISSION_SENSOR_KEYS: frozenset[str] = frozenset({
 #:     declares `bbchg.aborts`; same thing or not is unknown;
 #:   - `bbrun`, `bbnav`, `mssnNavStats`, `bbchg3.estCap`, `batInfo`
 #:     sensors: their meaning on Prime is unconfirmed beyond the name;
-#:   - `stuck_count_30d`, `last_error_code`, `last_error_at`: see the
-#:     inventory (no stuck result on Prime; Classic-only source).
+#:   - `last_error_code`, `last_error_at`: from the mission store on
+#:     Prime (_PRIME_MISSION_SENSOR_KEYS), not from a shadow.
 _PRIME_SHADOW_SENSOR_FIELDS: dict[str, tuple[str, str]] = {
     "mission_start_time": ("cleanMissionStatus", "mssnStrtTm"),
     "mission_elapsed_time": ("cleanMissionStatus", "mssnStrtTm"),
@@ -925,6 +945,35 @@ def _add_prime_mission_sensors(
         for description in SENSORS
         if description.key in wanted
     ]
+    if getattr(data, "mission_store", None) is not None:
+        # 4.8-7: the Classic cloud analytics, from the mission store.
+        entities += [
+            PrimeCleaningPerformanceSensor(data.blid, config_entry),
+            PrimeCleaningAnalytics30dSensor(data.blid, config_entry),
+            PrimeEventCounts30dSensor(data.blid, config_entry),
+            PrimeMissionsPerChargeSensor(data.blid, config_entry),
+        ]
+        # 4.8-9: room areas and accessibility from the rooms map's outlines.
+        from .sensor_rooms import (  # noqa: PLC0415
+            PrimeRoomAccessibilityScoresSensor,
+            PrimeRoomAreasSensor,
+        )
+
+        entities += [
+            PrimeRoomAreasSensor(data.blid, config_entry),
+            PrimeRoomAccessibilityScoresSensor(data.blid, config_entry),
+        ]
+        # 4.8-10: dirt against outside sensors, when some are chosen.
+        if config_entry.options.get(CONF_CORRELATION_ENTITIES):
+            entities.append(RoombaDirtCorrelationSensor(None, data.blid, config_entry))
+        # 4.8-8: the health score from what Prime has: the speed trend,
+        # anomalous missions and stucks. Battery and edge coverage are
+        # Classic readings, so the score's breakdown lacks them.
+        if getattr(data, "robot_profile_store", None) is not None:
+            entities += [
+                RoombaRobotHealthSensor(None, data.blid, None, config_entry),
+                RoombaHealthScoreTrendSensor(None, data.blid, None, config_entry),
+            ]
 
     # Mission progress: elapsed time, current room, remaining estimate.
     # Not part of SENSORS -- it is its own entity class, and Classic
@@ -1040,4 +1089,7 @@ class RoombaMaintenanceStatusSensor(IRobotEntity, SensorEntity):
                 level: sorted(i.id for i in items if i.level == level)
                 for level in (LEVEL_SOON, LEVEL_DUE, LEVEL_OVERDUE)
             },
+            # Whether the cleaning tasks (clean.*) are on: a card cannot
+            # tell "off" from "none for this robot" by their absence.
+            "care_reminders": care_reminders_enabled(self._config_entry.options),
         }

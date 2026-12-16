@@ -47,10 +47,17 @@ from homeassistant.components.device_tracker import SourceType, TrackerEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from . import roomba_reported_state
-from .const import DOCK_TASK_PHASES, MISSION_END_PHASES, POSE_POINT_CM_TO_MM
-from .geometry_utils import pose_point_to_map_mm, raw_pose_mm_to_map
-from .live_position import LivePositionStream
+from .reported_state import roomba_reported_state
+from .const import (
+    DOCK_TASK_PHASES,
+    FRAME_CLOUD_MAP,
+    FRAME_POSE,
+    MISSION_END_PHASES,
+    POSE_POINT_CM_TO_MM,
+)
+from .geometry_utils import pose_point_to_map_mm
+from .live_position import LivePositionStream, requested_position_mm
+from .position_room import auto_position_turn, fixed_live_path_turn
 from .entity import IRobotEntity
 from .structural_failures import record_failure, record_success
 from .models import ConnectionType, RoombaConfigEntry
@@ -597,6 +604,41 @@ class RoombaDeviceTracker(IRobotEntity, TrackerEntity):
         """
         return None
 
+    def _requested_position_on_rooms_map(
+        self, data: Any, live: LivePositionStream
+    ) -> tuple[float, float, str]:
+        """A requested position where the rooms map draws it (card #38).
+
+        NOT THE OWN POSE'S AXIS SWAP. Requested positions are in the cloud
+        map's frame, turned the way the iRobot app turned the map
+        (`requested_position_mm`); the cleaning map has drawn them so
+        since 4.3.3, while this kept swapping x and y as for the robot's
+        own pose, and a card put @ojschumann's i8+ in the wrong place.
+
+        The turn is the one the cleaning map applies to this mission;
+        with that map off, the one "Align the path with the rooms" gives.
+        Then into the rooms map's frame: the aligner's once it has
+        aligned, as the rooms map draws its polygons, otherwise the cloud
+        map's own.
+        """
+        turn = live.turn_rad
+        if turn is None:
+            entry = self._config_entry
+            turn = fixed_live_path_turn(getattr(entry, "options", None))
+            if turn is None:
+                coordinator = getattr(data, "cloud_coordinator", None)
+                turn = auto_position_turn(
+                    getattr(data, "path_turn", None),
+                    getattr(coordinator, "umf_data", None),
+                )[0]
+        x, y = requested_position_mm(live.latest, turn)
+        aligner = getattr(data, "umf_aligner", None)
+        if aligner is not None and getattr(aligner, "aligned", False) is True:
+            placed = aligner.umf_to_pose(x, y)
+            if isinstance(placed, tuple) and len(placed) == 2:
+                return float(placed[0]), float(placed[1]), FRAME_POSE
+        return x, y, FRAME_CLOUD_MAP
+
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         attrs: dict[str, Any] = {}
@@ -623,6 +665,7 @@ class RoombaDeviceTracker(IRobotEntity, TrackerEntity):
                 map_x, map_y = pose_point_to_map_mm(point)
                 attrs["map_x_mm"] = round(map_x)
                 attrs["map_y_mm"] = round(map_y)
+                attrs["frame"] = FRAME_POSE
 
         data = self._config_entry.runtime_data
 
@@ -637,13 +680,15 @@ class RoombaDeviceTracker(IRobotEntity, TrackerEntity):
             and isinstance(live, LivePositionStream)
             and live.latest is not None
         ):
-            x_mm = live.latest.x * 1000.0
-            y_mm = live.latest.y * 1000.0
-            attrs["x_mm"] = round(x_mm)
-            attrs["y_mm"] = round(y_mm)
-            map_x, map_y = raw_pose_mm_to_map(x_mm, y_mm)
+            attrs["x_mm"] = round(live.latest.x * 1000.0)
+            attrs["y_mm"] = round(live.latest.y * 1000.0)
+            map_x, map_y, frame = self._requested_position_on_rooms_map(data, live)
             attrs["map_x_mm"] = round(map_x)
             attrs["map_y_mm"] = round(map_y)
+            # WHICH MILLIMETRES, said rather than left to `position_source`
+            # (card I18): the rooms map's frame once aligned, else the
+            # cloud map's.
+            attrs["frame"] = frame
             attrs["position_source"] = "request"
         mts = getattr(data, "mission_timer_store", None)
         phase = (state.get("cleanMissionStatus") or {}).get("phase", "")

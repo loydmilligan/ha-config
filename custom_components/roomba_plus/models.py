@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from roombapy_prime.models import RobotSerialInfo
     from .blocking_manager import BlockingManager
     from .cloud_coordinator import IrobotCloudCoordinator
+    from .capabilities import RobotCapabilities
     from .const import RobotProfile
     from .geometry_store import GeometryStore
     from .grid_store import GridStore                # v2.2.0 F9
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from .mission_store import MissionStore          # v1.8.0 L1
     from .map_renderer import MapRenderer
     from .live_position import LivePositionStream        # 4.3
+    from .obstacle_review import ObstacleReviewChecker   # 4.7.0b15
     from .presence_manager import PresenceManager    # v1.8.0 L6
     from .dirt_threshold_manager import DirtThresholdManager  # v2.4 F11
     from .outline_store import OutlineStore                    # v2.4 F-EPHEMERAL
@@ -124,6 +126,11 @@ class RoombaData:
     # NEW (V4/Prime): populated only for CLOUD_ONLY entries, by
     # _async_setup_entry_prime() in __init__.py.
     prime_robot: "PrimeRobot | None" = None
+    #: The robot's REST calls on the account's REST client (4.8-12,
+    #: prime_rest.PrimeRest), set up beside the robot. Calls that go to
+    #: the cloud's REST interface use this, not the robot's deprecated
+    #: passthroughs.
+    prime_rest: Any = None
     #: Saved favourites as [{id, name}], read once at setup. Exposed as
     #: a vacuum attribute so automations and the map card can use them
     #: without an entity each.
@@ -196,6 +203,11 @@ class RoombaData:
     #: drift apart.
     prime_room_map_ids: dict[str, str] = field(default_factory=dict)
 
+    #: {p2map_id: {zone name: room name}}: the room each saved zone lies
+    #: in, from the outlines the rooms map draws (4.8, card I20). Only
+    #: the maps the rooms map has drawn.
+    prime_zone_rooms: dict[str, dict[str, str]] = field(default_factory=dict)
+
     #: {p2map_id: active_p2mapv_id} as last read from the cloud.
     #:
     #: READ EVERYWHERE, RECORDED NOWHERE. `get_active_map_versions()` is
@@ -205,6 +217,11 @@ class RoombaData:
     #: absence from the file was repeatedly read as the robot not having
     #: one, which is a different thing entirely.
     prime_map_versions: dict[str, str] = field(default_factory=dict)
+    #: {room id: (name, ring in mm)} of the map the Prime rooms map shows,
+    #: for the room area sensors (4.8-9).
+    prime_room_outlines: dict[str, tuple[str, list[tuple[float, float]]]] = field(
+        default_factory=dict
+    )
 
     #: The last map the robot said it was standing on.
     #:
@@ -237,6 +254,10 @@ class RoombaData:
     #: Found by @utkjmitch, who traced it from `mission_progress`
     #: reading `unknown` on a robot with 50 imported missions.
     hass_ref: Any = None
+    #: The suction level picked in Home Assistant for Prime starts, and
+    #: the robot's last start it was picked after (prime_start_choice).
+    #: The select restores it after a restart.
+    prime_suction_pick: tuple[int, Any] | None = None
     prime_coordinator: "PrimeCoordinator | None" = None
     prime_status_coordinator: "PrimeStatusCoordinator | None" = None
     #: Consumable parts (filter, brushes, pads, dirt bag). The only
@@ -318,10 +339,19 @@ class RoombaData:
     #: robot's model, read once per setup (parts_catalog.py, 4.5.0).
     help_catalogue: dict[str, str] = field(default_factory=dict)
     map_capability: MapCapability = MapCapability.NONE
+    #: What the robot can do (capabilities.py, 4.7-4): set at setup, kept
+    #: current as messages change a signal. `capabilities_at_setup` is what
+    #: the setup decided from, for `changed_since_setup` in diagnostics.
+    capabilities: "RobotCapabilities | None" = None
+    capabilities_at_setup: "RobotCapabilities | None" = None
     renderer: MapRenderer | None = None
     #: Positions requested from a robot that does not publish its own
     #: (4.3, live_position.py). None without a renderer to draw them.
     live_position: LivePositionStream | None = None
+    #: The obstacle review after each mission (4.7.0b15, #271,
+    #: obstacle_review.py). None unless its option is on and a Classic
+    #: robot has an iRobot account.
+    obstacle_review: "ObstacleReviewChecker | None" = None
     #: The room the robot's position puts it in (4.4.0, position_room.py),
     #: fed by the map from either kind of position.
     position_room: PositionRoomTracker = field(default_factory=PositionRoomTracker)

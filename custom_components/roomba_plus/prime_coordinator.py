@@ -57,9 +57,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from . import cloud_errors
-from . import mission_battery
+from . import mission_battery, mission_recorder
 from .area_resolver import async_room_area_fields
 from .command_watch import note_prime_shadows
+from .correlation import capture_snapshot
 from .mission_started import fire_mission_started, prime_start_details
 from .const import DOMAIN, EVENT_ROOM_COMPLETED, EVENT_STUCK
 
@@ -72,8 +73,10 @@ from roombapy_prime import (
 from roombapy_prime.models import MissionTimelineReport, SoftwareStatusShadow
 from roombapy_prime.mqtt_client import SubscriptionRejectedError
 
+from .repairs import async_note_classic_on_cloud
 from .structural_failures import record_failure, record_success
 from .prime_favorites import async_favorites_attribute
+from .prime_rest import prime_rest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -338,6 +341,9 @@ class PrimeCoordinator(DataUpdateCoordinator[MissionTimelineReport]):
                             type(delta.payload).__name__,
                         )
                         continue
+                    mission_recorder.note(
+                        self.hass, self.entry.entry_id, "timeline", delta.payload,
+                    )
                     report = MissionTimelineReport.from_json(delta.payload)
                     self._fire_room_completed_if_changed(report)
                     self.async_set_updated_data(report)
@@ -392,6 +398,17 @@ class PrimeCoordinator(DataUpdateCoordinator[MissionTimelineReport]):
         event_ts: float | None = None
         is_room_event = False
         events = getattr(report, "event", None) or []
+        if events and not _event_places_robot(events[0]):
+            # A DRIVE THROUGH ANOTHER REGION IS NOT A ROOM CHANGE (#280,
+            # @LasseBSJ). On the way to its first room his robot crossed
+            # regions 10 and 11, and the timeline's newest entry became
+            # a `traversal`. Read as "no room", that made room 14 the
+            # room just left: the display moved to the second room 50
+            # seconds into the mission, while the robot had not reached
+            # the first. Only an entry that says where the robot is (a
+            # room, a drive, the end) moves the room; any other leaves
+            # it as it was.
+            return
         if events:
             ts = getattr(events[0], "start_time", None)
             if isinstance(ts, (int, float)) and not isinstance(ts, bool):
@@ -617,6 +634,72 @@ class PrimeCoordinator(DataUpdateCoordinator[MissionTimelineReport]):
 
 
 
+#: Timeline entries that end a mission: the robot is in no room after.
+_MISSION_END_EVENT_TYPES: Final = frozenset({"fin"})
+
+
+def _event_places_robot(event: Any) -> bool:
+    """Whether a timeline entry says which room the robot is in (#280).
+
+    A room, a drive (to a room or to the dock) or the mission's end do.
+    A drive through a region on the way (`traversal`), relocalising,
+    the start, a pad wash or an error do not: the robot is where the
+    last entry that did say so put it.
+    """
+    return (
+        getattr(event, "room", None) is not None
+        or getattr(event, "travel", None) is not None
+        or getattr(event, "event_type", None) in _MISSION_END_EVENT_TYPES
+    )
+
+
+#: The setting whose value a settings line shows (#279). Every other
+#: setting is named, never valued.
+_TRACED_SETTING: Final = "suctionLevel"
+
+
+def describe_settings_update(payload: object) -> str:
+    """One `rw-settings` update/accepted as a log line (#279).
+
+    @rafgirao's Max 600 reported a new suction level and, a fraction of a
+    second later, the one before. Whether that second report carries the
+    whole settings document (a stale snapshot) or the level alone (a
+    deliberate step back), and whether a desired value from another
+    client came in between, is what this line shows: the shadow's
+    version and time, which keys each side carries, the suction level on
+    each side with the time the cloud recorded it, and whether the writer
+    set a client token (Roomba+ does not). Names and the one level only,
+    no other values.
+    """
+    if not isinstance(payload, dict):
+        return "rw-settings update without a document"
+    state = payload.get("state")
+    state = state if isinstance(state, dict) else {}
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+
+    def side(name: str) -> str:
+        values = state.get(name)
+        if not isinstance(values, dict) or not values:
+            return f"{name} none"
+        keys = sorted(str(k) for k in values)
+        text = f"{name} {len(keys)} key(s) [{', '.join(keys)}]"
+        if _TRACED_SETTING in values:
+            stamps = metadata.get(name)
+            stamp = (
+                stamps.get(_TRACED_SETTING) if isinstance(stamps, dict) else None
+            )
+            at = stamp.get("timestamp") if isinstance(stamp, dict) else None
+            text += f", {_TRACED_SETTING}={values[_TRACED_SETTING]!r} (set {at})"
+        return text
+
+    return (
+        f"rw-settings update v{payload.get('version')} at {payload.get('timestamp')}: "
+        f"{side('reported')}; {side('desired')}; "
+        f"client token {'yes' if payload.get('clientToken') else 'no'}"
+    )
+
+
 def _deep_merge_reported(existing: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """CONFIRMED NECESSARY (real field report, chairstacker, with
     screenshots showing the exact failure): AWS IoT Device Shadow's
@@ -777,6 +860,8 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         config_entry: ConfigEntry,
         blid: str,
         prime_robot: PrimeRobot,
+        *,
+        classic_on_cloud: bool = False,
     ) -> None:
         #: NARROWED ONCE PER CLASS, not asserted at fifteen call sites.
         #:
@@ -790,6 +875,9 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         #: and rewrote the reads in all of them. A test caught it
         #: immediately. Three classes, three declarations.
         self.entry: ConfigEntry = config_entry
+        #: A Classic robot set up over the cloud (#265): a refused status
+        #: subscription is then worth a repair issue, see `_note_refused`.
+        self.classic_on_cloud = classic_on_cloud
         super().__init__(
             hass,
             _LOGGER,
@@ -856,6 +944,7 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 _LOGGER.warning(
                     "roomba_plus: could not seed named shadow %r for %s: %s", name, self.blid, exc
                 )
+                self._note_refused(exc)
                 last_exc = exc
                 continue
             # Same `dict | str`: a string payload carries no shadow.
@@ -886,6 +975,7 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             _LOGGER.warning(
                 "roomba_plus: could not seed classic/unnamed shadow for %s: %s", self.blid, exc
             )
+            self._note_refused(exc)
 
         self.async_set_updated_data(seeded)
 
@@ -894,6 +984,18 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._async_watch_status_updates(),
             name=f"roomba_plus_prime_status_watch_{self.blid}",
         )
+
+    def _note_refused(self, exc: BaseException) -> None:
+        """A Classic robot on the cloud whose status the cloud refuses.
+
+        @gloopy-purple-liquid's Combo Essentials (#265): every status
+        subscription refused, commands still delivered, the state frozen
+        at its first reading. Only for a Classic robot: on a Prime robot a
+        refusal is one shadow its model lacks (@takacstiborap's 205), and
+        it carries on without it.
+        """
+        if self.classic_on_cloud and isinstance(exc, SubscriptionRejectedError):
+            async_note_classic_on_cloud(self.hass, self.entry, refused=True)
 
     async def _async_watch_status_updates(self) -> None:
         """Runs for the lifetime of the config entry. Parses each
@@ -934,9 +1036,17 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                             break
                     if shadow_name is None:
                         continue
+                    if shadow_name == "rw-settings" and _LOGGER.isEnabledFor(logging.DEBUG):
+                        _LOGGER.debug(
+                            "roomba_plus: %s: %s", self.blid,
+                            describe_settings_update(response.payload),
+                        )
                     reported = (response.payload if isinstance(response.payload, dict) else {}).get("state", {}).get("reported", {})
                     if not reported:
                         continue
+                    mission_recorder.note(
+                        self.hass, self.entry.entry_id, "shadow", reported, shadow=shadow_name,
+                    )
                     updated = dict(self.data or {})
                     updated[shadow_name] = _deep_merge_reported(updated.get(shadow_name) or {}, reported)
                     self.entry.runtime_data.last_mqtt_message_ts = _time.time()
@@ -960,6 +1070,7 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                self._note_refused(exc)
                 _LOGGER.exception(
                     # NOT INSTRUMENTED: a watcher ending is the normal
                 # shape of a disconnect, and the reconnect
@@ -1118,6 +1229,8 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             initiator=initiator, scope=scope, rooms=rooms,
             mission_number=status.get("nMssn"),
         )
+        # 4.8-10: the outside sensors at the start, for the dirt correlation.
+        capture_snapshot(self.hass, self.entry)
         manager = getattr(self.entry.runtime_data, "presence_manager", None)
         if manager is None:
             return
@@ -1156,6 +1269,44 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             "minutes_stuck": None,
             "last_known_position": None,
         })
+
+    def _plan_new_mission(
+        self, store: Any, mission_id: str, status: dict[str, Any], *, keep: bool
+    ) -> None:
+        """The plan of a mission that has just started (#259).
+
+        FROM THE ROBOT'S LAST COMMAND, as Classic does: a room clean
+        started in the app, by a schedule or by Home Assistant carries
+        its regions there. @woopstar's three rooms from the app had no
+        plan here, so progress and the end time followed nothing.
+
+        AND THE LAST MISSION'S PLAN GOES. A new mission number reset the
+        room index but kept the planned rooms, so his app run showed the
+        `12` of an earlier mission as its current room for hours. With no
+        usable command the plan is the whole home, which the timeline
+        fills room by room (`_note_room_without_plan`).
+
+        `keep`: Home Assistant wrote a plan for this start moments ago,
+        and the command it sent may not have reached the shadow yet.
+        That plan stays unless the command says otherwise.
+        """
+        try:
+            region_ids = _regions_of_start(
+                prime_last_command(self.entry.runtime_data), status
+            )
+            if region_ids is None and keep:
+                return
+            from .prime_mission_sync import prime_mission_plan  # noqa: PLC0415
+
+            names, total, per_room = prime_mission_plan(
+                self.entry.runtime_data, region_ids or []
+            )
+            store.set_mission_plan(
+                mission_id, names, total, self.hass, self.entry.entry_id,
+                room_estimates_sec=per_room if names else None,
+            )
+        except Exception:  # noqa: BLE001 -- the plan must not stop the stream
+            _LOGGER.debug("Prime: could not plan the new mission", exc_info=True)
 
     def _note_phase_for_timer(self, shadows: dict[str, Any]) -> None:
         """Feeds phase transitions to MissionTimerStore.
@@ -1319,7 +1470,16 @@ class PrimeStatusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 # Keyed on the mission id changing rather than on the
                 # phase, because a robot that pauses and resumes re-enters
                 # "run" with the same mission and should keep its trail.
+                new_mission = (
+                    mission_id != "prime"
+                    and getattr(store, "mission_id", None) != mission_id
+                )
+                sent_from_here = new_mission and _plan_is_pending(store)
                 store.on_phase_run(mission_id, self.hass, self.entry.entry_id)
+                if new_mission:
+                    self._plan_new_mission(
+                        store, mission_id, status, keep=sent_from_here
+                    )
             else:
                 # Anything that is not "run" ends the running segment --
                 # including charge, evac and stuck. The store flushes the
@@ -1535,11 +1695,11 @@ class PrimePartsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def __init__(
         self,
         hass: HomeAssistant,
-        prime_robot: Any,
+        rest: Any,
         blid: str,
         config_entry: ConfigEntry,
     ) -> None:
-        self.prime_robot = prime_robot
+        self.rest = rest
         self.blid = blid
         super().__init__(
             hass,
@@ -1573,7 +1733,7 @@ class PrimePartsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hardware nobody here owns.
         """
         try:
-            info = await self.prime_robot.get_robot_parts()
+            info = await self.rest.get_robot_parts()
         except Exception as exc:  # noqa: BLE001
             raise UpdateFailed(f"could not fetch consumable parts: {exc}", translation_domain=DOMAIN, translation_key="parts_unreadable", translation_placeholders={"error": str(exc)}) from exc
 
@@ -1673,7 +1833,7 @@ class PrimeScheduleCoordinator(DataUpdateCoordinator[list[tuple[str, list[Any]]]
     def __init__(
         self,
         hass: HomeAssistant,
-        prime_robot: Any,
+        rest: Any,
         blid: str,
         config_entry: ConfigEntry,
     ) -> None:
@@ -1689,7 +1849,7 @@ class PrimeScheduleCoordinator(DataUpdateCoordinator[list[tuple[str, list[Any]]]
         #: and rewrote the reads in all of them. A test caught it
         #: immediately. Three classes, three declarations.
         self.entry: ConfigEntry = config_entry
-        self.prime_robot = prime_robot
+        self.rest = rest
         self.blid = blid
 
         #: {region_id: room name}, refreshed alongside the schedules.
@@ -1767,7 +1927,7 @@ class PrimeScheduleCoordinator(DataUpdateCoordinator[list[tuple[str, list[Any]]]
                 parse_active_map_versions,
             )
 
-            raw = await self.prime_robot.get_active_map_versions()
+            raw = await self.rest.get_active_map_versions()
             names = build_room_name_map(
                 parse_active_map_versions(raw), blid=self.blid
             )
@@ -1839,12 +1999,12 @@ class PrimeScheduleCoordinator(DataUpdateCoordinator[list[tuple[str, list[Any]]]
         here would not be.
         """
         data = self.entry.runtime_data
-        robot = getattr(data, "prime_robot", None)
+        rest = prime_rest(data)
         household = getattr(data, "prime_household_id", None)
-        if robot is None or household is None:
+        if rest is None or household is None:
             return None
         try:
-            return await robot.get_dnd_settings(household)
+            return await rest.get_dnd_settings(household)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("roomba_plus: could not read quiet hours", exc_info=True)
             return None
@@ -2065,6 +2225,53 @@ def prime_region_names_from_command(data: Any) -> dict[str, str]:
         if region_id and label:
             names[str(region_id)] = str(label)
     return names
+
+
+def _plan_is_pending(store: Any) -> bool:
+    """Whether the timer holds a plan Home Assistant wrote for a start it
+    sent, not yet tied to a mission number: room_cleaning keys it
+    `<map>:<regions>`, a mission number has no colon."""
+    mission_id = getattr(store, "mission_id", None)
+    return isinstance(mission_id, str) and ":" in mission_id and bool(
+        getattr(store, "planned_rooms", None)
+    )
+
+
+#: How far a command may lie from the mission's start and still be the
+#: one that started it. The app's command and the robot's start time come
+#: from two clocks, the robot's and the phone's.
+_COMMAND_START_SLACK_SECONDS = 600
+
+
+def _regions_of_start(
+    last: dict[str, Any], status: dict[str, Any]
+) -> list[str] | None:
+    """The region ids of the command that started this mission.
+
+    [] for a start without regions (the whole home). None when the last
+    command is not a start, or is from a different time than the
+    mission's start -- a scheduled run leaves the last room clean in
+    place, and its rooms are not this run's.
+    """
+    if not isinstance(last, dict) or last.get("command") not in ("start", "clean"):
+        return None
+    sent = last.get("time")
+    started = status.get("mssnStrtTm") if isinstance(status, dict) else None
+    if (
+        isinstance(sent, (int, float)) and not isinstance(sent, bool)
+        and isinstance(started, (int, float)) and not isinstance(started, bool)
+        and started > 0
+        and abs(float(sent) - float(started)) > _COMMAND_START_SLACK_SECONDS
+    ):
+        return None
+    ids: list[str] = []
+    for region in last.get("regions") or []:
+        if not isinstance(region, dict):
+            continue
+        region_id = region.get("region_id") or region.get("id")
+        if region_id is not None and str(region_id):
+            ids.append(str(region_id))
+    return ids
 
 
 def prime_last_command(data: Any) -> dict[str, Any]:

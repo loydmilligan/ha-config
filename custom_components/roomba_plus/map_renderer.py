@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .const import MAX_PLAUSIBLE_STEP_MM
 from .room_layout import CELL_MM as LAYOUT_CELL_MM
 
 if TYPE_CHECKING:
@@ -304,7 +305,10 @@ CLEANED_ALPHA   = 0.5
 CLEANED_LAYER_COLOUR = (91, 177, 205, 255)
 PATH_COLOUR     = ( 30, 100, 200, 255)  # Deep blue — travel path
 DOCK_COLOUR     = ( 80, 180,  80, 255)  # Green — dock station marker
-ROBOT_COLOUR    = ( 30, 100, 200, 255)  # Blue — robot position
+#: MAGENTA, NOT THE PATH'S BLUE (a user's suggestion). The marker was the path's
+#: own colour, so on a map full of blue track a robot that had stopped,
+#: stuck or not, was hard to find. Magenta is in no other layer.
+ROBOT_COLOUR    = (190, 100, 200, 255)  # Magenta — robot position
 ARROW_COLOUR    = (255, 255, 255, 255)  # White — direction arrow on robot
 STUCK_COLOUR    = (220,  60,  60, 255)  # Red — stuck event marker
 
@@ -548,8 +552,9 @@ class MapRenderer:
     _MIN_STEP_DT_S: float = 2.5
     #: How many recent intervals the measured floor is taken from.
     _DT_WINDOW: int = 20
-    #: Past this, continuity is gone whatever the elapsed time.
-    _MAX_STEP_CEILING_MM: float = 3000.0
+    #: Past this, continuity is gone whatever the elapsed time
+    #: (const.MAX_PLAUSIBLE_STEP_MM, shared with live_position).
+    _MAX_STEP_CEILING_MM: float = MAX_PLAUSIBLE_STEP_MM
 
 
     def _allowed_step_mm(self, dt_s: float) -> float:
@@ -1167,6 +1172,9 @@ class MapRenderer:
             # DUAL-GRID fields): a state dump saved before this existed
             # simply has no "accepted_jump_log" key.
             "accepted_jump_log": [list(j) for j in self._accepted_jump_log],
+            # Where the line breaks (@jamd-pt). Without it a restored
+            # path was drawn straight through every jump.
+            "breaks": sorted(self._breaks),
         }
 
     def restore_state(self, state: dict[str, Any]) -> bool:
@@ -1241,15 +1249,36 @@ class MapRenderer:
                 for j in state.get("accepted_jump_log", [])
             ]
 
+            self._breaks = self._restored_breaks(state.get("breaks"))
+
             _LOGGER.debug(
-                "MapRenderer: restored %d points, %d stuck events",
-                len(self._points), len(self._stuck_px),
+                "MapRenderer: restored %d points, %d stuck events, %d breaks",
+                len(self._points), len(self._stuck_px), len(self._breaks),
             )
             return True
 
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MapRenderer: restore_state failed: %s", exc)
             return False
+
+    def _restored_breaks(self, saved: Any) -> set[int]:
+        """The breaks of a restored path.
+
+        A dump from before breaks were saved has none. Its jumps longer
+        than the step ceiling are breaks whatever the timing, so those
+        are found again from the points; a shorter jump that broke the
+        line at the time cannot be told from driving and stays joined.
+        """
+        if isinstance(saved, list):
+            return {
+                i for i in saved
+                if isinstance(i, int) and 0 < i < len(self._points)
+            }
+        ceiling_px = self._MAX_STEP_CEILING_MM / max(float(self._cfg.scale), 1e-6)
+        return {
+            i for i in range(1, len(self._points))
+            if math.dist(self._points[i - 1], self._points[i]) > ceiling_px
+        }
 
     # ── Read-only properties ──────────────────────────────────────────────────
 
@@ -1807,8 +1836,13 @@ class MapRenderer:
         """
         r = self._mm_radius_px(self._cfg.robot_diameter_mm / 2, min_px=2)
         fitted = [fit_px(px, py) for px, py in self._points]
-        for px, py in self._interpolated(fitted, max_gap_px=r):
-            draw.ellipse([px - r, py - r, px + r, py + r], fill=CLEANED_LAYER_COLOUR)
+        # FILLED PER CONTINUOUS RUN, as _draw_path draws its line
+        # (@jamd-pt): filling across a break painted a band of cleaned
+        # floor along a jump the robot never drove.
+        starts = [0, *sorted(i for i in self._breaks if 0 < i < len(fitted))]
+        for start, end in zip(starts, [*starts[1:], len(fitted)], strict=True):
+            for px, py in self._interpolated(fitted[start:end], max_gap_px=r):
+                draw.ellipse([px - r, py - r, px + r, py + r], fill=CLEANED_LAYER_COLOUR)
 
     def _draw_path(
         self, draw: ImageDraw.ImageDraw,

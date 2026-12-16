@@ -42,6 +42,7 @@ from .const import (
     EVENT_START_BLOCKED as _EVENT_START_BLOCKED,
     EVENT_START_TIMEOUT as _EVENT_START_TIMEOUT,
 )
+from .robot_log import robot_logger
 
 if TYPE_CHECKING:
     from .models import RoombaConfigEntry
@@ -103,7 +104,11 @@ class BlockingManager:
             try:
                 cb()
             except Exception:  # noqa: BLE001
-                pass
+                # One listener failing must not keep the others from
+                # hearing it; it is still worth a line.
+                robot_logger(_LOGGER, self._entry).debug(
+                    "BlockingManager: a state listener failed", exc_info=True,
+                )
 
     @property
     def is_queued(self) -> bool:
@@ -254,7 +259,7 @@ class BlockingManager:
         except asyncio.CancelledError:
             return  # Task was cancelled by cancel_queue() — no event
         if self.is_queued:
-            _LOGGER.warning(
+            robot_logger(_LOGGER, self._entry).warning(
                 "BlockingManager: queue timed out after %d s — "
                 "sensors still active: %s",
                 seconds,
@@ -362,6 +367,14 @@ class BlockingManager:
                 lambda: _prime.send_simple_command("start"),
             )
             record_command(self._entry, "start", {"command": "start"}, ok=bool(_ok))
+            if _ok is False:
+                # Not raised: this start runs from a timer, where an error
+                # has nobody to reach. Said where a user looks instead
+                # (KONZEPT_4_7_BEFEHLSBAU, E5).
+                robot_logger(_LOGGER, self._entry).warning(
+                    "Roomba+: the delayed start was not acknowledged by "
+                    "iRobot's broker; delivery is unknown"
+                )
         elif data.roomba is not None:
             # BOTH GENERATIONS RECORD. Classic's `send_command` returns
             # nothing to check, so `ok` stays None -- "sent, result
@@ -386,7 +399,10 @@ class BlockingManager:
             try:
                 unsub()
             except Exception:  # noqa: BLE001
-                pass
+                # Unload goes on; the rest are still cancelled.
+                robot_logger(_LOGGER, self._entry).debug(
+                    "BlockingManager: a listener could not be cancelled", exc_info=True,
+                )
         self._cancel_listeners.clear()
         self._queued_since = None
         self._timeout_at = None

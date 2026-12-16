@@ -29,15 +29,25 @@ from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
 
 from .area_resolver import async_room_area_fields
-from .const import CONF_ROOM_SCHEDULE, mission_command, mission_command_regions
+from .const import CONF_ROOM_SCHEDULE, prime_room_outlines_signal
+from .mission_rules import mission_command, mission_command_regions
 from .entity import IRobotEntity
+from .position_room import PositionRoomTracker
 from .prime_room_map import SIGNAL_PRIME_ROOM_NAMES
 from .models import RoombaConfigEntry
+from .robot_profile_store import RobotProfileStore
 from .prime_coordinator import prime_current_state, prime_last_command
 from .room_times import STAT_SUFFIXES, current_cleaning_mode, measured_room_seconds, typical_room_seconds
 from .room_cleaning import CommandRegionNames, region_names_across_maps
+from .room_cleaning import region_maps_for, regions_by_pmap_for
 
 _LOGGER = logging.getLogger("custom_components.roomba_plus.sensor")
+
+#: The region maps are worked out in room_cleaning since 4.7-7, next to
+#: the commands that use them. The old names stay: the sensor facade
+#: exports `_region_maps_for`, and the tests patch both here.
+_region_maps_for = region_maps_for
+_regions_by_pmap_for = regions_by_pmap_for
 
 
 class RoombaEdgeCoverageSensor(IRobotEntity, SensorEntity):
@@ -55,6 +65,7 @@ class RoombaEdgeCoverageSensor(IRobotEntity, SensorEntity):
         key="recent_edge_coverage_ratio",
         name="Recent edge coverage ratio",
         translation_key="recent_edge_coverage_ratio",
+        entity_registry_enabled_default=False,  # 4.8-3: rarely needed
     )
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -143,7 +154,24 @@ def _get_planned_room_order(data: Any) -> list[str]:
     """
     cc = getattr(data, "cloud_coordinator", None)
     if cc is None:
-        return []
+        # A PRIME ROBOT HAS NO CLOUD COORDINATOR, AND ITS PLAN IS IN THE
+        # TIMER STORE (#280, @LasseBSJ). The plan is written there at the
+        # mission's start, from Home Assistant or from the app's command,
+        # with room names. Returning nothing here left every Prime
+        # mission without a room list: `room_sequence` empty, no
+        # per-room estimates (_prime_room_time_estimates was never
+        # reached), and a remaining time taken from the average of whole
+        # missions -- 76 minutes where the app said 11.
+        #
+        # NOT A LIST OF THE ROOMS ENTERED SO FAR. A mission without a plan
+        # collects the rooms the timeline names (`rooms_from_positions`);
+        # that is a record, not a forecast, and read as a plan it would
+        # leave only the current room to count down.
+        mts = getattr(data, "mission_timer_store", None)
+        if mts is None or getattr(mts, "rooms_from_positions", False) is True:
+            return []
+        planned = getattr(mts, "planned_rooms", None)
+        return [str(n) for n in planned] if isinstance(planned, list) else []
     reported = data.roomba.master_state.get("state", {}).get("reported", {})
     last_cmd = reported.get("lastCommand", {})
 
@@ -284,8 +312,7 @@ def _prime_room_time_estimates(
         str(name).lower(): str(rid) for rid, name in room_names.items() if name
     }
 
-    from roombapy_prime.models import TimeEstimates  # noqa: PLC0415
-
+    command_params = _prime_command_params(config_entry)
     out: list[int | None] = []
     for room_name in planned_order:
         # The planned order may already be ids; if it is, use them
@@ -297,7 +324,7 @@ def _prime_room_time_estimates(
         by_region = estimates.by_region if estimates is not None else {}
         rid = key if key in by_region else by_name.get(key.lower())
         best = (
-            TimeEstimates.best(by_region.get(rid) or [])
+            _estimate_for_mission(by_region.get(rid) or [], command_params.get(rid))
             if rid else None
         )
         if best is None or not best.is_confident or best.seconds is None:
@@ -305,6 +332,60 @@ def _prime_room_time_estimates(
             continue
         out.append(int(best.seconds))
     return out
+
+
+def _prime_command_params(config_entry: Any) -> dict[str, dict[str, Any]]:
+    """The cleaning parameters of each room in the robot's last command.
+
+    A Prime command carries them per region: `{"region_id": "14",
+    "params": {"operatingMode": 2, "suctionLevel": 2, "twoPass": false}}`
+    (@LasseBSJ's diagnostics, #280). Empty where the command has none.
+    """
+    try:
+        last = prime_last_command(config_entry.runtime_data)
+    except Exception:  # noqa: BLE001 -- an estimate is not worth an error
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for region in (last.get("regions") if isinstance(last, dict) else None) or []:
+        if not isinstance(region, dict):
+            continue
+        rid = region.get("region_id") or region.get("id")
+        params = region.get("params")
+        if rid is not None and isinstance(params, dict) and params:
+            out[str(rid)] = dict(params)
+    return out
+
+
+def _estimate_for_mission(estimates: list[Any], params: dict[str, Any] | None) -> Any:
+    """The room's estimate for the settings this mission cleans with (#280).
+
+    THE FIRST ESTIMATE IS NOT THE MISSION'S. iRobot sends one estimate per
+    set of cleaning settings, 36 per room on @LasseBSJ's robot, in an order
+    of its own. Taking the first gave 588, 750 and 808 seconds for three
+    rooms the mission's settings put at 294, 375 and 202: 36 minutes where
+    the app said 15.
+
+    Matched on the settings the estimates know (a key they never carry,
+    such as `noAutoPasses`, is left out of the match); the closest set
+    wins (TimeEstimates.best). Without settings, or with none matching,
+    the first confident estimate, as before.
+    """
+    from roombapy_prime.models import TimeEstimates  # noqa: PLC0415
+
+    if params:
+        known = {
+            str(k) for e in estimates for k in (getattr(e, "params", None) or {})
+        }
+        wanted = {k: v for k, v in params.items() if k in known}
+        if wanted:
+            matched = TimeEstimates.best(estimates, **wanted)
+            if matched is not None:
+                return matched
+            _LOGGER.debug(
+                "roomba_plus: no time estimate for the settings %s; first "
+                "confident one used", sorted(wanted),
+            )
+    return TimeEstimates.best(estimates)
 
 
 def _estimate_cache_key(region_id: str, params: dict[str, Any] | None) -> str:
@@ -922,6 +1003,20 @@ def _resolve_smart_tier_room_state(config_entry: Any) -> dict[str, Any]:
             current_room = planned_order[_seen]
             next_room = planned_order[_seen + 1] if _seen + 1 < len(planned_order) else None
 
+    # THE LAST ROOM A POSITION CONFIRMED, NO LONGER FOLLOWED (4.8.1, #283,
+    # @cwar36). When positions stop, the room the robot was last seen in
+    # stays on display: a whole-home run has no plan to move on to. It was
+    # still labelled `position`, half an hour after the last one arrived,
+    # and an automation following the robot had no way to tell.
+    _tracker = getattr(data, "position_room", None)
+    _last_position = (
+        _by_position
+        and isinstance(_tracker, PositionRoomTracker)
+        and _tracker.last_in_room is not None
+        and _tracker.current == current_room
+        and not _tracker.active()
+    )
+
     if estimated_remaining_min is None:
         # v2.9.0 — fallback for whenever the per-room estimate calculation
         # above didn't produce a value: no planned_order at all, OR a
@@ -957,7 +1052,8 @@ def _resolve_smart_tier_room_state(config_entry: Any) -> dict[str, Any]:
         # the honest thing is to say so rather than assert a room nobody
         # verified. His framing, and it is the right one.
         "current_room_source": (
-            "position" if _by_position
+            "last_position" if _last_position
+            else "position" if _by_position
             else "estimate" if current_room is not None
             else "mission_timer"
         ),
@@ -1005,7 +1101,7 @@ class RoombaMissionProgress(IRobotEntity, SensorEntity):
 
     entity_description = SensorEntityDescription(
         key="mission_progress",
-        name="Mission progress",
+        name="Mission – Progress",
         translation_key="mission_progress",
     )
 
@@ -1644,7 +1740,7 @@ class RoombaRoomsOverdueSensor(IRobotEntity, SensorEntity):
 
     entity_description = SensorEntityDescription(
         key="rooms_overdue",
-        name="Rooms overdue",
+        name="Rooms – Overdue",
         translation_key="rooms_overdue",
     )
 
@@ -2035,55 +2131,8 @@ class RoombaRoomCleaningHistorySensor(IRobotEntity, SensorEntity):
 ROOMS_ATTRIBUTE = "rooms"
 
 
-def _regions_by_pmap_for(runtime_data: Any) -> dict[str, dict[str, str]] | None:
-    """{pmap_id: {region_id: name}} for every map, or None.
-
-    The per-map companion to `_region_maps_for`, which returns the
-    ACTIVE map only. @dduff617 (S9+, four Smart Maps) showed that
-    resolving history against the active map alone leaves rooms from
-    other floors as raw ids -- and a raw id then counts as its own
-    never-cleaned "room", inflating every overdue and visit-count
-    figure on a multi-map account.
-    """
-    if runtime_data.has_cloud and runtime_data.cloud_coordinator is not None:
-        by_pmap = runtime_data.cloud_coordinator.regions_by_pmap
-        # Checked rather than cast: runtime_data is untyped here, and a
-        # cast would let a future shape change through silently.
-        if isinstance(by_pmap, dict):
-            return by_pmap
-    return None
 
 
-def _region_maps_for(runtime_data: Any) -> tuple[dict[str, str], dict[str, str] | None]:
-    """v3.3.0 ROOM-SCHED foundation fix — module-level twin of
-    RoombaLastMissionSummarySensor._region_map_and_umf so the
-    room-history/overdue sensors resolve names the same way."""
-    region_map: dict[str, str] = {}
-    if runtime_data.has_cloud and runtime_data.cloud_coordinator is not None:
-        # ROOMS **AND** ZONES. `regions` holds rooms; the coordinator
-        # keeps clean zones in a separate `zones` property, and reading
-        # only the first left every zone out of the overdue sensor's
-        # `rooms` attribute -- the one place a template can enumerate
-        # them from (@ibernstone asked how).
-        #
-        # Sixth instance of this shape: a better-populated source
-        # appeared later and the places reading the older one were never
-        # revisited. See `scripts/check_prime_sources.py`.
-        # Rooms AND zones, across every map: `region_names_across_maps()`
-        # merges `regions_by_pmap` (which now carries both) on top of the
-        # active map's own two lists.
-        region_map = region_names_across_maps(runtime_data.cloud_coordinator)
-    # PRIME HAS NO CLOUD COORDINATOR AT ALL. `prime_room_names` is flat
-    # and holds rooms and zones together, so a Prime robot's template
-    # gets the same list a Classic one does.
-    for rid, name in (
-        getattr(runtime_data, "prime_room_names", None) or {}
-    ).items():
-        region_map.setdefault(str(rid), name)
-    umf_regions: dict[str, str] | None = None
-    if not region_map and runtime_data.umf_aligner and runtime_data.umf_aligner.aligned:
-        umf_regions = runtime_data.umf_aligner.rid_to_name()
-    return region_map, umf_regions
 
 
 def _id_to_display_name(cc: Any) -> dict[str, str]:
@@ -2280,6 +2329,116 @@ class RoombaRoomAccessibilityScoresSensor(IRobotEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, dict[str, Any]]:
         return self._scores
+def _ring_area_m2(ring_mm: list[tuple[float, float]]) -> float:
+    """Shoelace area of a ring in millimetres, in m²."""
+    twice = sum(
+        x1 * y2 - x2 * y1
+        for (x1, y1), (x2, y2) in zip(ring_mm, ring_mm[1:] + ring_mm[:1], strict=True)
+    )
+    return abs(twice) / 2 / 1_000_000
+
+
+class _PrimeRoomOutlineSensor(IRobotEntity, SensorEntity):
+    """Reads the outlines the Prime rooms map published (4.8-9).
+
+    The rooms map fetches the map once for its picture; these sensors
+    take its outlines rather than fetching it a second time. They are
+    empty while that image entity is disabled.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _key: str
+
+    def __init__(self, blid: str, config_entry: RoombaConfigEntry) -> None:
+        super().__init__(None, blid, config_entry)
+        self._entry = config_entry
+        self._attr_translation_key = self._key
+        self._attr_unique_id = f"{self.robot_unique_id}_{self._key}"
+
+    @property
+    def suggested_object_id(self) -> str:
+        return self._key
+
+    @property
+    def _outlines(self) -> dict[str, tuple[str, list[tuple[float, float]]]]:
+        return getattr(self._entry.runtime_data, "prime_room_outlines", None) or {}
+
+    def _areas_by_rid(self) -> dict[str, float]:
+        return {
+            rid: _ring_area_m2(ring)
+            for rid, (_name, ring) in self._outlines.items()
+            if len(ring) >= 3
+        }
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, prime_room_outlines_signal(self._blid), self.async_write_ha_state
+            )
+        )
+
+
+class PrimeRoomAreasSensor(_PrimeRoomOutlineSensor):
+    """Floor area per room on Prime, from the rooms map's outlines."""
+
+    _key = "room_areas"
+
+    @property
+    def native_value(self) -> int:
+        return len(self.extra_state_attributes)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, float]:
+        outlines = self._outlines
+        return {
+            outlines[rid][0]: round(area, 2) for rid, area in self._areas_by_rid().items()
+        }
+
+
+class PrimeRoomAccessibilityScoresSensor(_PrimeRoomOutlineSensor):
+    """Accessibility per room on Prime: the time per m² only.
+
+    Classic adds coverage and stuck spots from its coverage grid, which
+    Prime has no counterpart of; the score here compares each room's
+    cleaning time per m² with this robot's other rooms.
+    """
+
+    _key = "room_accessibility_scores"
+
+    @property
+    def _scores(self) -> dict[str, dict[str, Any]]:
+        areas = self._areas_by_rid()
+        store = getattr(self._entry.runtime_data, "mission_store", None)
+        if not areas or store is None:
+            return {}
+        seconds: dict[str, float] = {}
+        for record in store.records:
+            for rid, value in (record.get("room_durations_sec") or {}).items():
+                if isinstance(value, (int, float)) and value > 0:
+                    seconds[str(rid)] = seconds.get(str(rid), 0.0) + value
+        time_per_area = {
+            rid: total / areas[rid] for rid, total in seconds.items() if areas.get(rid)
+        }
+        raw = RobotProfileStore.room_accessibility_scores({}, {}, time_per_area)
+        outlines = self._outlines
+        return {
+            outlines[rid][0]: value
+            for rid, value in raw.items()
+            if value.get("score") is not None and rid in outlines
+        }
+
+    @property
+    def native_value(self) -> int:
+        return len(self._scores)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, dict[str, Any]]:
+        return self._scores
+
+
 class RoombaRelocalisationRateSensor(IRobotEntity, SensorEntity):
     """L9-MAP (v3.1.0) — self-calibrating relocalisation rate sensor.
 

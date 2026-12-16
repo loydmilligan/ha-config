@@ -43,7 +43,7 @@ rules:
   dependency-transparency:
     status: done
     comment: >
-      roombapy==2.0.2 and roombapy-prime[map]==0.9.2, pinned in manifest
+      roombapy==2.0.2 and roombapy-prime[map]==0.9.5, pinned in manifest
       requirements; both are published on PyPI with public source.
   docs-actions:
     status: done
@@ -154,9 +154,9 @@ rules:
   parallel-updates:
     status: done
     comment: >
-      PARALLEL_UPDATES is set in all ten platform modules: binary_sensor,
-      button, calendar, device_tracker, image, select, sensor, switch, todo,
-      vacuum.
+      PARALLEL_UPDATES is set in all eleven platform modules: binary_sensor,
+      button, calendar, device_tracker, event, image, select, sensor, switch,
+      todo, vacuum. A test fails for a platform module without it.
   reauthentication-flow:
     status: done
     comment: >

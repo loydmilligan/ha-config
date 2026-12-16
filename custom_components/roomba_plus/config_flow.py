@@ -57,18 +57,22 @@ from homeassistant.const import CONF_DELAY, CONF_HOST, CONF_NAME, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
-from . import CannotConnect, async_connect_or_timeout, async_disconnect_or_timeout, roomba_reported_state
-from . import cloud_errors
+from . import CannotConnect, _warm_tls_context, async_connect_or_timeout, async_disconnect_or_timeout
+from .reported_state import roomba_reported_state
+from . import cloud_errors, mqtt_session
 from .cloud_account import async_login, async_offer, async_peek
 from .entity_cleanup import (
     async_remove_prime_only_entities,
     async_set_maintenance_diagnostics_hidden,
 )
+from . import capabilities
 from .const import (
     CARE_GUIDE_ON_ERROR_CHOICES,
+    SIGNAL_MAP_IMAGES_UPDATED,
     TROUBLESHOOTING_URL,
     CONF_BRUSH_HOURS,
     CONF_CARE_GUIDE_ON_ERROR,
@@ -124,7 +128,9 @@ from .const import (
     CONF_MAP_NOMOP_ZONES,
     CONF_MAP_ROOM_LABELS,
     CONF_REGION_SENSORS,
+    CONF_OBSTACLE_REVIEW,
     CONF_RESEND_SWALLOWED,
+    DEFAULT_OBSTACLE_REVIEW,
     DEFAULT_RESEND_SWALLOWED,
     CONF_PAUSE_TIMEOUT_MIN,
     DEFAULT_PAUSE_TIMEOUT_MIN,
@@ -155,7 +161,6 @@ from .const import (
     DEFAULT_PRESENCE_MODE,
     DOMAIN,
     ROOMBA_SESSION,
-    has_smart_map,
 )
 from .dirt_threshold_manager import TRIGGER_MULTIPLIER_DEFAULT
 from .care_guides import (
@@ -171,6 +176,7 @@ from .care_guides import (
     when_text,
 )
 from .maintenance_model import LEVELS
+from .obstacle_review import offers_obstacle_review
 from .models import ConnectionType, MapCapability, RoombaConfigEntry
 from .naming_map import naming_map_markdown
 from .room_cleaning import smart_rooms_to_name
@@ -178,6 +184,24 @@ from .room_seg_store import RoomSegStore, area_number
 from .todo import MaintenanceWording
 
 _LOGGER = logging.getLogger(__name__)
+
+#: The two halves of the old "Connection settings" form (4.8-1), by
+#: option key. Every field of that form is in exactly one (a test
+#: holds it); the keys themselves are unchanged.
+SETTINGS_SECTIONS: dict[str, frozenset[str]] = {
+    "map": frozenset({
+        "map_enabled", "live_position_requests", "live_path_turn",
+        "map_size_px", "map_scale_mm_per_px", "map_rotation",
+        "wall_thickness_cm", "door_width_cm", "map_room_labels",
+        "map_clean_zones", "map_keepout_zones", "map_nomop_zones",
+    }),
+    "behavior": frozenset({
+        "resend_swallowed_command", "pause_timeout_minutes",
+        "prime_favorite_buttons", "enable_schedule_calendar",
+        "region_sensors", "floor_label", "correlation_entities",
+        "obstacle_review",
+    }),
+}
 
 #: Minutes a robot may stand paused before it is sent home; 0 is off
 #: (4.6.0, B15, pause_timeout.py).
@@ -491,6 +515,14 @@ async def validate_input(
     # See the note in __init__.py: roombapy 2.x dropped the factory, and
     # `continuous`/`delay` with it. This call passed `continuous=True`
     # explicitly, which is now the only behaviour there is.
+    # OFF THE LOOP FIRST (#265): building the client builds roombapy's
+    # TLS context, which loads the system certificates. Setup warms it in
+    # an executor; the flow did not, and Home Assistant logged the
+    # blocking call on every reconfigure.
+    await hass.async_add_executor_job(_warm_tls_context)
+    # A validation the flow gives up on must not leave the robot held for
+    # the next try (#265); see `mqtt_session`.
+    mqtt_session.ensure_installed()
     roomba = RoombaClient(
         data[CONF_HOST],
         data[CONF_BLID],
@@ -1835,7 +1867,9 @@ class RoombaPlusOptionsFlow(OptionsFlow):
         data = self.config_entry.runtime_data
 
         # ── ⚙  Connection ──────────────────────────────────────────────────
-        menu: list[str] = ["settings"]
+        # MAP AND BEHAVIOR, not "Connection settings" (4.8-1): that form
+        # held twenty fields and none about the connection.
+        menu: list[str] = ["map_settings", "behavior_settings"]
         if data.map_capability in (MapCapability.EPHEMERAL, MapCapability.SMART):
             menu.append("cloud_credentials")
 
@@ -1857,12 +1891,9 @@ class RoombaPlusOptionsFlow(OptionsFlow):
         if data.map_capability == MapCapability.SMART and data.has_cloud:
             menu.append("room_schedule")
 
-        # ── 🗺  Map ────────────────────────────────────────────────────────
-        if data.map_capability in (MapCapability.EPHEMERAL, MapCapability.SMART):
-            menu.append("map_management")
-        # CF4: single "rooms" entry routes internally to zones/smart_zones
-        if data.map_capability in (MapCapability.EPHEMERAL, MapCapability.SMART):
-            menu.append("rooms")
+        # ── 🗺  Rooms and zones: one entry, its own menu (4.8-1) ──────────
+        if self._rooms_menu():
+            menu.append("rooms_menu")
 
         # ── 🔧  Maintenance (4.5.0): every maintenance setting in one place.
         # Last of the regular entries: it was second, right under the
@@ -1884,6 +1915,28 @@ class RoombaPlusOptionsFlow(OptionsFlow):
             menu_options=menu,
             description_placeholders={},
         )
+
+    def _rooms_menu(self) -> list[str]:
+        """The entries under Configure → Rooms & zones (4.8-1): naming,
+        zone management and, on a Classic Smart Map robot, room numbers
+        by hand. Three entries of the main menu before."""
+        data = self.config_entry.runtime_data
+        entries: list[str] = []
+        if data.map_capability in (MapCapability.EPHEMERAL, MapCapability.SMART):
+            # CF4: single "rooms" entry routes internally to zones/smart_zones
+            entries.extend(["rooms", "map_management"])
+        # ROOM NUMBERS BY HAND (4.6.13). The step existed and the docs sent
+        # Smart Map owners without an iRobot account here, but no menu
+        # offered it. A Classic Smart Map robot is the only one it serves.
+        if data.map_capability == MapCapability.SMART and getattr(data, "prime_robot", None) is None:
+            entries.append("smart_zones_manual")
+        return entries
+
+    async def async_step_rooms_menu(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure → Rooms & zones (4.8-1)."""
+        return self.async_show_menu(step_id="rooms_menu", menu_options=self._rooms_menu())
 
     async def async_step_rooms(
         self, user_input: dict[str, Any] | None = None
@@ -1957,16 +2010,43 @@ class RoombaPlusOptionsFlow(OptionsFlow):
             },
         )
 
-    async def async_step_settings(
+    async def async_step_map_settings(
         self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure → Map: how the maps are drawn (4.8-1)."""
+        return await self.async_step_settings(user_input, section="map")
+
+    async def async_step_behavior_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure → Behavior: what Roomba+ does and offers (4.8-1)."""
+        return await self.async_step_settings(user_input, section="behavior")
+
+    def _show_settings(self, schema: dict[Any, Any], section: str | None) -> ConfigFlowResult:
+        """The settings form, or one section of it (4.8-1).
+
+        ONE FORM BUILT, TWO SHOWN. "Connection settings" held the map's
+        drawing and the integration's behaviour together, twenty fields
+        and none about the connection. The fields and their conditions
+        stay where they are; a section keeps its own keys, in order.
+        """
+        if section is None:
+            return self.async_show_form(step_id="settings", data_schema=vol.Schema(schema))
+        keys = SETTINGS_SECTIONS[section]
+        return self.async_show_form(
+            step_id=f"{section}_settings",
+            data_schema=vol.Schema({k: v for k, v in schema.items() if str(k) in keys}),
+        )
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None, section: str | None = None
     ) -> ConfigFlowResult:
         """Connection and map settings form.
 
         BRANCHES ON connection_type (this session): a CLOUD_ONLY (Prime)
         entry used to land on this SAME form as Classic, showing fields
-        that mean nothing for Prime at all (CONF_MAP_SIZE_PX/CONF_MAP_SCALE/
-        CONF_CORRELATION_ENTITIES -- all Classic-only rendering/correlation
-        concepts). Prime now gets its own, deliberately minimal form
+        that mean nothing for Prime at all (CONF_MAP_SIZE_PX/CONF_MAP_SCALE --
+        Classic-only rendering concepts). Prime now gets its own, deliberately minimal form
         instead -- today that's just CONF_ENABLE_SCHEDULE_CALENDAR, the
         only cross-tier preference that exists so far (see that constant's
         own docstring, const.py, for why it defaults to True)."""
@@ -1979,9 +2059,7 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                 updated = dict(options)
                 updated.update(user_input)
                 return self.async_create_entry(title="", data=updated)
-            return self.async_show_form(
-                step_id="settings",
-                data_schema=vol.Schema(
+            return self._show_settings(
                     {
                         vol.Optional(
                             CONF_ENABLE_SCHEDULE_CALENDAR,
@@ -2034,6 +2112,14 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                             ),
                         ): bool,
                         # Send a robot left paused home (4.6.0, B15).
+                        # 4.8-10: dirt against outside sensors, from the
+                        # mission records' dirt detects.
+                        vol.Optional(
+                            CONF_CORRELATION_ENTITIES,
+                            default=options.get(CONF_CORRELATION_ENTITIES, []),
+                        ): SelectorEntitySelector(
+                            SelectorEntitySelectorConfig(domain="sensor", multiple=True)
+                        ),
                         vol.Optional(
                             CONF_PAUSE_TIMEOUT_MIN,
                             default=options.get(
@@ -2074,8 +2160,8 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                         ): bool,
                         # Walls and doors on the rooms map (4.5.0).
                         **_wall_and_door_fields(options),
-                    }
-                ),
+                    },
+                    section,
             )
 
         if user_input is not None:
@@ -2219,6 +2305,19 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                 # Configure → Maintenance (4.5.0), on both generations.
             }
         )
+        # THE OBSTACLE REVIEW (4.7.0b15, #271): offered to a robot with
+        # a camera, as the app offers it, and with an iRobot account to
+        # ask. An option already on stays visible so it can be turned off.
+        if options.get(CONF_OBSTACLE_REVIEW) or (
+            getattr(self.config_entry.runtime_data, "has_cloud", False)
+            and self._robot_has_camera()
+        ):
+            schema[
+                vol.Optional(
+                    CONF_OBSTACLE_REVIEW,
+                    default=options.get(CONF_OBSTACLE_REVIEW, DEFAULT_OBSTACLE_REVIEW),
+                )
+            ] = bool
         # THE 900-SERIES LAYOUT (4.5.0): straight walls drawn from the
         # areas. How thick a wall is decides which two rooms' sides are
         # one wall; how wide a door is, its gap. Right after the map
@@ -2234,9 +2333,13 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                 if key == CONF_MAP_ROTATION:
                     ordered.update(layout_fields)
             schema = ordered
-        return self.async_show_form(
-            step_id="settings", data_schema=vol.Schema(schema)
-        )
+        return self._show_settings(schema, section)
+
+    def _robot_has_camera(self) -> bool:
+        """True when the robot's SKU is one the app reviews images for."""
+        roomba = getattr(self.config_entry.runtime_data, "roomba", None)
+        state = roomba_reported_state(roomba) if roomba is not None else {}
+        return offers_obstacle_review(state.get("sku") if isinstance(state, dict) else None)
 
     def _robot_reports_no_pose(self) -> bool:
         """True when the robot's shadow carries no `pose`.
@@ -2908,6 +3011,14 @@ class RoombaPlusOptionsFlow(OptionsFlow):
             return False
         return zone_id in options.get(CONF_SMART_ZONE_HIDDEN, [])
 
+    def _redraw_map_images(self) -> None:
+        """Have the map pictures fetched again: an area named or hidden
+        here changes them, and the options may not change with it, so no
+        update listener runs (4.8, card I24)."""
+        async_dispatcher_send(
+            self.hass, SIGNAL_MAP_IMAGES_UPDATED.format(self.config_entry.entry_id)
+        )
+
     def _save_zone_edits_atomic(self) -> ConfigFlowResult:
         """Apply all pending zone edits atomically in a single options write."""
 
@@ -2932,6 +3043,7 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                 data.room_seg_store.async_save(self.hass, self.config_entry.entry_id),
                 name="roomba_plus_room_seg_store_save",
             )
+            self._redraw_map_images()
         else:
             # SMART: alias layer in options
             aliases: dict[str, Any] = dict(options.get(CONF_SMART_ZONE_ALIASES, {}))
@@ -2998,6 +3110,7 @@ class RoombaPlusOptionsFlow(OptionsFlow):
                 self.hass,
                 room_seg_store.async_save(self.hass, self.config_entry.entry_id),
             )
+            self._redraw_map_images()
             return self.async_create_entry(title="", data=self.config_entry.options)
 
         if not unconfirmed:
@@ -3063,7 +3176,7 @@ class RoombaPlusOptionsFlow(OptionsFlow):
         """
         data = self.config_entry.runtime_data
         state = roomba_reported_state(data.roomba)
-        if not has_smart_map(state):
+        if not capabilities.of_state(state).has_smart_map:
             return self.async_create_entry(title="", data=self.config_entry.options)
 
         coordinator = getattr(data, "cloud_coordinator", None)
@@ -3140,7 +3253,7 @@ class RoombaPlusOptionsFlow(OptionsFlow):
         """
 
         state = roomba_reported_state(self.config_entry.runtime_data.roomba)
-        if not has_smart_map(state):
+        if not capabilities.of_state(state).has_smart_map:
             return self.async_create_entry(title="", data=self.config_entry.options)
 
         errors: dict[str, str] = {}
@@ -3294,15 +3407,10 @@ class RoombaPlusOptionsFlow(OptionsFlow):
             }),
             errors=errors,
             description_placeholders={
-                "current_user": current_user or "not configured",
-                # CF3 (v2.6.0): contextual scope label so SMART and EPHEMERAL
-                # users understand what cloud credentials unlock for their robot.
-                "cloud_scope": (
-                    "room maps and analytics"
-                    if getattr(self.config_entry.runtime_data, "map_capability", None)
-                    and self.config_entry.runtime_data.map_capability.value == "smart"
-                    else "analytics only"
-                ),
+                # "–", not English words, in every language's sentence
+                # (4.6.13). `cloud_scope` went at the same time: no text
+                # had used it.
+                "current_user": current_user or "–",
             },
         )
 

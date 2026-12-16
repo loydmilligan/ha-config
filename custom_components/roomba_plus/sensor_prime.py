@@ -64,6 +64,7 @@ from .maintenance_model import MaintenanceItem
 from .prime_dirt import unfinished_missions
 from .const import (
     DOMAIN,
+    neutral_object_id,
     prime_runtime_hours,
     PHASE_LABELS,
     CLEANING_PHASES,
@@ -73,12 +74,13 @@ from .const import (
     READINESS_STATE_LABELS,
     decode_not_ready,
     get_localized_error_entry,
-    prime_blocking_faults,
     state_slug,
 )
+from .mission_rules import prime_blocking_faults
 from .entity import IRobotEntity
 from .models import RoombaConfigEntry
 from .prime_coordinator import prime_last_command
+from .schedule_parser import parse_prime_schedule_occurrences
 
 #: RE-EXPORTED ON PURPOSE. `binary_sensor.py` imports this helper from
 #: here; it lives in this module because the Prime error sensor is its
@@ -119,7 +121,7 @@ class PrimeMissionEventSensor(IRobotEntity, SensorEntity):
 
     @property
     def suggested_object_id(self) -> str:
-        return self.entity_description.key
+        return neutral_object_id(self.entity_description.key)
 
     @property
     def _report(self) -> Any | None:
@@ -307,7 +309,7 @@ class PrimeConnectionHealthSensor(IRobotEntity, SensorEntity):
 
     @property
     def suggested_object_id(self) -> str:
-        return self.entity_description.key
+        return neutral_object_id(self.entity_description.key)
 
     @property
     def _coordinator(self) -> Any | None:
@@ -352,7 +354,7 @@ class _PrimeCurrentStateSensorBase(IRobotEntity, SensorEntity):
 
     @property
     def suggested_object_id(self) -> str:
-        return self.entity_description.key
+        return neutral_object_id(self.entity_description.key)
 
     @property
     def _current_state(self) -> Any:
@@ -446,6 +448,9 @@ class PrimeCleaningModeSensor(_PrimeCurrentStateSensorBase):
         device_class=SensorDeviceClass.ENUM,
         options=["vacuuming", "mopping", "vacuuming_and_mopping"],
     )
+    # 4.8-3: diagnostic, like the suction level sensor; the Cleaning mode
+    # select is the control.
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(
         self, blid: str, config_entry: RoombaConfigEntry, *, disabled: bool = False
@@ -892,6 +897,8 @@ class PrimeSuctionLevelSensor(_PrimeCurrentStateSensorBase):
         translation_key="prime_suction_level",
         device_class=SensorDeviceClass.ENUM,
         options=["invalid", "low", "medium", "high", "turbo"],
+        # 4.8-3: the Suction level select shows and sets it.
+        entity_registry_enabled_default=False,
     )
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -1070,7 +1077,7 @@ class _PrimeStatsSensorBase(IRobotEntity, SensorEntity):
 
     @property
     def suggested_object_id(self) -> str:
-        return self.entity_description.key
+        return neutral_object_id(self.entity_description.key)
 
     @property
     def _stats(self) -> Any:
@@ -1353,7 +1360,7 @@ class PrimeSerialNumberSensor(IRobotEntity, SensorEntity):
 
     @property
     def suggested_object_id(self) -> str:
-        return self.entity_description.key
+        return neutral_object_id(self.entity_description.key)
 
     @property
     def native_value(self) -> str | None:
@@ -1378,7 +1385,7 @@ class PrimeSerialNumberSensor(IRobotEntity, SensorEntity):
 
 
 def _blocking_faults(status: Any) -> dict[int, frozenset[str]]:
-    """const.prime_blocking_faults(), under the name the sensors use."""
+    """mission_rules.prime_blocking_faults(), under the name the sensors use."""
     return prime_blocking_faults(status)
 
 
@@ -1453,7 +1460,7 @@ class PrimeErrorSensor(_PrimeCurrentStateSensorBase):
         key="prime_error",
         translation_key="error",
     )
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # 4.8-3: no category, like the Classic error sensor.
 
     def __init__(self, blid: str, config_entry: RoombaConfigEntry) -> None:
         super().__init__(blid, config_entry)
@@ -1551,6 +1558,10 @@ class PrimeErrorSensor(_PrimeCurrentStateSensorBase):
                 attrs["error_title"] = entry["label"]
             if entry.get("description"):
                 attrs["error_description"] = entry["description"]
+            # What to do, where the text is ours (Card G2, 4.8): the
+            # battery errors and those whose app text points to a guide.
+            if entry.get("action"):
+                attrs["error_action"] = entry["action"]
             if entry.get("source"):
                 attrs["error_text_source"] = entry["source"]
             help_url = help_url_for(
@@ -1948,14 +1959,12 @@ class PrimeConsumablePartSensor(IRobotEntity, SensorEntity):
         self.entity_description = SensorEntityDescription(
             key=f"prime_part_{part_id}",
             translation_key="prime_consumable_part",
-            entity_category=EntityCategory.DIAGNOSTIC,
         )
         known = _KNOWN_PARTS.get(part_id)
         if known:
             self.entity_description = SensorEntityDescription(
                 key=f"prime_part_{part_id}",
                 translation_key=known,
-                entity_category=EntityCategory.DIAGNOSTIC,
             )
         else:
             # Unknown part: keep the number visible. 202 and 212 have no
@@ -2695,3 +2704,57 @@ class PrimeRegionLastCleanedSensor(IRobotEntity, SensorEntity):
             self.async_on_remove(
                 coordinator.async_add_listener(self.schedule_update_ha_state)
             )
+
+
+class PrimeNextCleanSensor(IRobotEntity, SensorEntity):
+    """Status – Next clean on Prime, from the robot's schedules (4.8-10).
+
+    The same schedules and the same occurrence rules as the Prime
+    schedule calendar, so the two never disagree; only weekly schedules
+    have occurrences there, and so here. Unknown when none is on.
+    """
+
+    _attr_translation_key = "next_clean"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, blid: str, config_entry: RoombaConfigEntry) -> None:
+        IRobotEntity.__init__(self, roomba=None, blid=blid, config_entry=config_entry)
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{self.robot_unique_id}_next_clean"
+
+    @property
+    def suggested_object_id(self) -> str:
+        return "next_clean"
+
+    @property
+    def _coordinator(self) -> Any:
+        return getattr(self._config_entry.runtime_data, "prime_schedule_coordinator", None)
+
+    @property
+    def native_value(self) -> datetime | None:
+        coordinator = self._coordinator
+        if coordinator is None or not coordinator.data:
+            return None
+        schedules = [s for _cid, container in coordinator.data for s in container]
+        now = dt_util.now()
+        starts = [
+            start for start, *_rest in parse_prime_schedule_occurrences(
+                schedules, now, now + timedelta(days=8),
+            )
+            if start > now
+        ]
+        return min(starts) if starts else None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        coordinator = self._coordinator
+        if coordinator is not None:
+            self.async_on_remove(coordinator.async_add_listener(self.async_write_ha_state))
+        # The next start moves on when one passes, without a new fetch.
+        self.async_on_remove(
+            async_track_time_interval(self.hass, self._tick, timedelta(minutes=5))
+        )
+
+    @callback
+    def _tick(self, _now: datetime) -> None:
+        self.async_write_ha_state()

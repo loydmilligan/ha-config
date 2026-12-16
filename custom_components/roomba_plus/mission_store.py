@@ -33,11 +33,11 @@ from .const import (
     ROOMS_AWAITING_CLOUD_MAX_SEC,
     ROOMS_FROM_CLOUD,
     ROOMS_TRACKED,
-    room_event_covered_share,
-    room_event_was_cleaned,
 )
-from .room_times import learn_from_records, record_cleaning_mode, record_region_visits
-from .const import extract_region_id, fin_events_in_order, recovered_after_stuck, SQFT_TO_M2
+from .mission_rules import room_event_covered_share, room_event_was_cleaned
+from .room_times import learn_from_records, record_cleaning_mode, record_region_visits, seed_runs
+from .const import extract_region_id, SQFT_TO_M2
+from .mission_rules import fin_events_in_order, recovered_after_stuck
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -545,8 +545,12 @@ class MissionStore:
             return True
         return False
 
-    #: The command fields a Prime record gained in 4.6.0.
-    COMMAND_KEYS: tuple[str, ...] = ("initiator", "requested_region_ids", "scope", "cmd")
+    #: The command fields a Prime record gained in 4.6.0, and in 4.8 what
+    #: repeating it needs: which ids were zones, and the map.
+    COMMAND_KEYS: tuple[str, ...] = (
+        "initiator", "requested_region_ids", "scope", "cmd",
+        "requested_zone_ids", "requested_map_id",
+    )
 
     def add_missing_command_data(self, record: dict[str, Any]) -> bool:
         """Give a stored Prime record the command fields of 4.6.0.
@@ -564,7 +568,9 @@ class MissionStore:
             if existing.get("id") != record_id:
                 continue
             broken = str(existing.get("initiator") or "").startswith("MissionCommandRecord(")
-            if not broken and "scope" in existing:
+            # A record of rooms stored before 4.8 has no map (review 4.8, C6).
+            no_map = "requested_map_id" in record and "requested_map_id" not in existing
+            if not broken and "scope" in existing and not no_map:
                 return False
             changed = False
             if broken:
@@ -1348,6 +1354,7 @@ class MissionStore:
         effective_map: dict[str, str],
         by_pmap: dict[str, dict[str, str]] | None,
         default_mode: str | None,
+        runs: list[dict[str, Any]] | None = None,
     ) -> tuple[int, int]:
         """Learn per-room times from the cloud's room events of every
         record not learned from yet (4.2.15, room_times). Names come from
@@ -1361,7 +1368,26 @@ class MissionStore:
                 return self._record_region_map(rec, by_pmap) or {}
             return effective_map
 
-        return learn_from_records(self._records, cache, learned_keys, names_for, default_mode)
+        return learn_from_records(
+            self._records, cache, learned_keys, names_for, default_mode, runs,
+        )
+
+    def seed_room_runs(
+        self,
+        cache: dict[str, float],
+        learned_keys: list[str],
+        effective_map: dict[str, str],
+        by_pmap: dict[str, dict[str, str]] | None,
+        default_mode: str | None,
+    ) -> list[dict[str, Any]]:
+        """The runs of already learned missions, from their records
+        (room_times.seed_runs), named as learn_room_times() names them."""
+        def names_for(rec: dict[str, Any]) -> dict[str, str]:
+            if self._record_pmap_id(rec) is not None:
+                return self._record_region_map(rec, by_pmap) or {}
+            return effective_map
+
+        return seed_runs(self._records, cache, learned_keys, names_for, default_mode)
 
     def _record_room_names(
         self,
@@ -2292,7 +2318,7 @@ class MissionStore:
         # within five minutes of docking read as abandoned (@Hardy-196's
         # i7+: it reached the zone, cleaned it and drove home). The
         # timeline settles it now, by the same rule the mission end uses
-        # when it can (const.recovered_after_stuck), counted from the
+        # when it can (mission_rules.recovered_after_stuck), counted from the
         # stuck time the record kept.
         elif (
             rewrite_allowed

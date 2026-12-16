@@ -26,12 +26,12 @@ room display and fires the room events.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 import math
 from time import monotonic
 from typing import Any
 
-from .const import LIVE_PATH_TURN_CHOICES
+from .const import CONF_LIVE_PATH_TURN, DEFAULT_LIVE_PATH_TURN, LIVE_PATH_TURN_CHOICES
 
 #: Seconds in a room before it counts.
 DWELL_SEC = 15.0
@@ -332,6 +332,15 @@ class PathTurnLearner:
     def _payload(self) -> dict[str, Any]:
         return {"maps": self._maps}
 
+    async def async_flush(self) -> None:
+        """Write the counts now and drop the pending delayed write (4.6.13).
+
+        Called on unload: a reload could otherwise have the old learner's
+        delayed write (five minutes) land after the new one loaded.
+        """
+        if self._store is not None:
+            await self._store.async_save(self._payload())
+
     async def async_load(self, hass: Any, entry_id: str) -> None:
         """Read the counts kept for this entry; anything odd is dropped."""
         from homeassistant.helpers.storage import Store
@@ -355,6 +364,20 @@ class PathTurnLearner:
             if entry.get("decided") in TURN_ANGLES:
                 counts["decided"] = entry["decided"]
             self._maps[key] = counts
+
+
+def fixed_live_path_turn(options: Any) -> float | None:
+    """The angle "Align the path with the rooms" sets, or None for Automatic."""
+    from .cloud_coordinator import requested_position_turn
+
+    setting = (
+        options.get(CONF_LIVE_PATH_TURN, DEFAULT_LIVE_PATH_TURN)
+        if isinstance(options, Mapping)
+        else DEFAULT_LIVE_PATH_TURN
+    )
+    if setting in LIVE_PATH_TURN_CHOICES and setting != "auto":
+        return requested_position_turn(setting, None)[0]
+    return None
 
 
 def auto_position_turn(learner: Any, umf: Any) -> tuple[float, str | None]:

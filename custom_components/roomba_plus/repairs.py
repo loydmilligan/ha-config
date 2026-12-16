@@ -12,7 +12,9 @@ or a return-to-base mission).
 """
 from __future__ import annotations
 
+import datetime
 import logging
+import re
 import time
 from typing import Any
 
@@ -37,8 +39,10 @@ from homeassistant.config_entries import SOURCE_IGNORE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from . import capabilities
 from .const import (
     DOMAIN,
     EVENT_CANCELLATION_RECURRENCE,
@@ -52,7 +56,6 @@ from .const import (
     MAP_RETRAIN_STUCK_MINUTES,
     MAP_RETRAIN_WARN_MINUTES,
     get_localized_error_entry,
-    has_clean_base,
 )
 from .care_guides import (
     async_wording,
@@ -65,36 +68,101 @@ from .care_guides import (
 )
 from .care_guides import guide_id as care_guide_id
 from .geometry_utils import raw_pose_mm_to_map
+from .maintenance_store import MaintenanceStore
 from .parts_catalog import help_url_for
+from .robot_log import robot_logger
+from .reported_state import roomba_reported_state
 
 _LOGGER = logging.getLogger(__name__)
 
-# v3.5.0 Repairs redesign — in-memory "already fired for this occurrence"
-# state, keyed by f"{entry_id}_{key}". Not persisted, matching the existing
-# _map_updating_since / _health_low_since pattern: a fresh HA restart simply
-# re-arms the edge detector, which is fine — worst case a genuinely ongoing
-# pattern fires once more shortly after restart, it never spams.
-_event_armed: dict[str, bool] = {}
+# "Already fired for this occurrence", keyed by f"{entry_id}_{key}"; the
+# value is the occurrence's fingerprint. KEPT OVER A RESTART (@liblit): in
+# memory only, every restart re-armed the edge detector, and a condition
+# that rests on stored history -- a stuck pattern from weeks ago -- fired
+# again at the next check, every day or two with the same payload.
+_event_armed: dict[str, str] = {}
+#: The per-entry store each entry's latches are kept in, once loaded.
+_latch_stores: dict[str, Store[dict[str, Any]]] = {}
+_latches_unsaved: set[str] = set()
+_LATCH_STORAGE_VERSION = 1
+_LATCH_SAVE_DELAY = 1.0
 
 
-def _fire_once(hass: HomeAssistant, entry_id: str, key: str, event_type: str, data: dict[str, Any]) -> None:
+def event_latch_storage_key(entry_id: str) -> str:
+    """The hass.storage key of an entry's event latches."""
+    return f"roomba_plus_event_latch_{entry_id}"
+
+
+async def async_load_event_latches(hass: HomeAssistant, entry_id: str) -> None:
+    """Restore an entry's fired events before its first check runs."""
+    store: Store[dict[str, Any]] = Store(
+        hass, _LATCH_STORAGE_VERSION, event_latch_storage_key(entry_id)
+    )
+    _latch_stores[entry_id] = store
+    try:
+        data = await store.async_load()
+    except Exception as exc:  # noqa: BLE001 -- a damaged file re-arms, as before
+        _LOGGER.debug("Event latches for %s not loaded: %s", entry_id, exc)
+        return
+    prefix = f"{entry_id}_"
+    for key, fingerprint in ((data or {}).get("fired") or {}).items():
+        if isinstance(key, str) and isinstance(fingerprint, str):
+            _event_armed[prefix + key] = fingerprint
+
+
+def _latch_data(entry_id: str) -> dict[str, Any]:
+    prefix = f"{entry_id}_"
+    return {"fired": {
+        k[len(prefix):]: v for k, v in _event_armed.items() if k.startswith(prefix)
+    }}
+
+
+def _save_latches(entry_id: str) -> None:
+    store = _latch_stores.get(entry_id)
+    if store is None:
+        return
+    _latches_unsaved.add(entry_id)
+    store.async_delay_save(lambda: _latch_data(entry_id), _LATCH_SAVE_DELAY)
+
+
+async def async_flush_event_latches(entry_id: str) -> None:
+    """Write a pending change at unload. Store.async_save cancels the
+    delayed write, so it cannot land after a reload has loaded the file,
+    or after a removal has deleted it."""
+    store = _latch_stores.pop(entry_id, None)
+    if store is None or entry_id not in _latches_unsaved:
+        return
+    _latches_unsaved.discard(entry_id)
+    try:
+        await store.async_save(_latch_data(entry_id))
+    except Exception:  # noqa: BLE001 -- unload must never fail on this
+        _LOGGER.debug("Event latches for %s not written", entry_id, exc_info=True)
+
+
+def _fire_once(
+    hass: HomeAssistant, entry_id: str, key: str, event_type: str,
+    data: dict[str, Any], *, fingerprint: str = "fired",
+) -> None:
     """Fire event_type exactly once per sustained occurrence of `key`.
 
     Repeated calls while the underlying condition remains true do not
-    re-fire — only the transition into "true" does. Pairs with _disarm(),
-    which the caller invokes when the condition is no longer true so the
-    next transition can fire again.
+    re-fire — only the transition into "true" does, or a change of
+    `fingerprint` (a stuck pattern that moved to another place or time is
+    a new one). Pairs with _disarm(), which the caller invokes when the
+    condition is no longer true so the next transition can fire again.
     """
     state_key = f"{entry_id}_{key}"
-    if _event_armed.get(state_key):
+    if _event_armed.get(state_key) == fingerprint:
         return
-    _event_armed[state_key] = True
+    _event_armed[state_key] = fingerprint
+    _save_latches(entry_id)
     hass.bus.async_fire(event_type, data)
 
 
 def _disarm(entry_id: str, key: str) -> None:
     """Clear the fired-state for `key` so the next transition can fire again."""
-    _event_armed.pop(f"{entry_id}_{key}", None)
+    if _event_armed.pop(f"{entry_id}_{key}", None) is not None:
+        _save_latches(entry_id)
 
 
 async def async_create_fix_flow(
@@ -227,7 +295,7 @@ class SmartZoneNamingRepairFlow(RepairsFlow):
                 if not token:
                     continue
                 if "=" not in token:
-                    _LOGGER.warning(
+                    robot_logger(_LOGGER, self._config_entry).warning(
                         "SmartZoneNamingRepairFlow: skipping malformed token %r "
                         "(expected 'id=Name' format)",
                         token,
@@ -246,7 +314,6 @@ class SmartZoneNamingRepairFlow(RepairsFlow):
             #   3. pmaps[0] key as last resort
             # Must be resolved before the parsed/pmap_id checks below so
             # that pmap_id is always bound (fixes UnboundLocalError).
-            from . import roomba_reported_state  # noqa: PLC0415
             _state: dict[str, Any] = {}
             try:
                 runtime = self._config_entry.runtime_data
@@ -384,7 +451,6 @@ class SmartZoneNamingRepairFlow(RepairsFlow):
         """
         region_ids: set[str] = set()
         try:
-            from . import roomba_reported_state
             from .const import extract_region_id
             runtime = self._config_entry.runtime_data
             if not (runtime and runtime.roomba):
@@ -443,28 +509,30 @@ async def async_check_bbrun_reset(
     if current_hr < maintenance_store.battery_reset_hr:
         affected.append("battery")
 
+    issue_id = f"maintenance_baselines_reset_{config_entry.entry_id}"
     if not affected:
         # No reset detected -- clear any stale issue from a previous check
-        ir.async_delete_issue(hass, DOMAIN, "maintenance_baselines_reset")
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
 
     parts_str = ", ".join(affected)
     _LOGGER.warning(
-        "Roomba+: bbrun.hr (%d h) is lower than stored reset baselines "
+        "Roomba+: %s: bbrun.hr (%d h) is lower than stored reset baselines "
         "for: %s -- firmware update may have reset the runtime counter. "
         "Remaining-hours values are unreliable until parts are manually reset.",
+        config_entry.title,
         current_hr,
         parts_str,
     )
     ir.async_create_issue(
         hass,
         DOMAIN,
-        "maintenance_baselines_reset",
+        issue_id,
         is_fixable=False,
         is_persistent=False,
         severity=ir.IssueSeverity.WARNING,
         translation_key="maintenance_baselines_reset",
-        translation_placeholders={"parts": parts_str},
+        translation_placeholders={"name": config_entry.title, "parts": parts_str},
     )
 
 
@@ -545,10 +613,15 @@ async def async_check_furniture_change(
 
     reg = ir.async_get(hass)
     current: set[str] = set()
+    # ONE ROBOT'S AREAS, NOT EVERY ROBOT'S (4.6.12). The id was
+    # `furniture_<x>_<y>` for every robot, so the check of one robot
+    # deleted the areas of another -- they were "no longer a candidate"
+    # on a map they never came from.
+    prefix = furniture_issue_prefix(entry.entry_id)
 
     for area in furniture_areas(candidates):
         cells = [tuple(c["cell"]) for c in area]
-        issue_id = f"furniture_{cells[0][0]}_{cells[0][1]}"
+        issue_id = f"{prefix}{cells[0][0]}_{cells[0][1]}"
         current.add(issue_id)
 
         existing = reg.async_get_issue(DOMAIN, issue_id)
@@ -598,6 +671,7 @@ async def async_check_furniture_change(
             severity=ir.IssueSeverity.WARNING,
             translation_key="layout_change_detected",
             translation_placeholders={
+                "name": entry.title,
                 "x_mm": str(int(sum(c["x_mm"] for c in area) / len(area))),
                 "y_mm": str(int(sum(c["y_mm"] for c in area) / len(area))),
             },
@@ -607,8 +681,19 @@ async def async_check_furniture_change(
     issues = getattr(reg, "issues", None)
     if isinstance(issues, dict):
         for domain, issue_id in list(issues):
-            if domain == DOMAIN and issue_id.startswith("furniture_") and issue_id not in current:
+            if domain != DOMAIN or issue_id in current:
+                continue
+            if issue_id.startswith(prefix) or _LEGACY_FURNITURE_ID.fullmatch(issue_id):
                 ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+#: The id the layout issue had before 4.6.12, shared by every robot.
+_LEGACY_FURNITURE_ID = re.compile(r"furniture_-?\d+_-?\d+")
+
+
+def furniture_issue_prefix(entry_id: str) -> str:
+    """The id prefix of one robot's layout-change issues."""
+    return f"furniture_{entry_id}_"
 
 
 # F6f — battery contact / bus-communication anomaly thresholds.
@@ -707,7 +792,7 @@ async def async_check_battery_contact_issue(
     # enough to act on immediately, rather than waiting for it to repeat.
     # Does not affect the independent declining-peak-trend signal, which
     # has its own, unrelated evidence bar.
-    smberr_elevated, smberr_count = _smberr_elevated(data)
+    smberr_elevated, _smberr = _smberr_elevated(data)
     effective_debounce = 1 if smberr_elevated else _CONTACT_ANOMALY_DEBOUNCE
 
     # ── Signal 2: declining peak-per-charge-cycle trend ─────────────────
@@ -750,16 +835,14 @@ async def async_check_battery_contact_issue(
             severity=ir.IssueSeverity.WARNING,
             translation_key="battery_contact_suspect",
             translation_placeholders={
+                "name": config_entry.title,
                 "cause": cause,
                 "recent_peaks": ", ".join(f"{p:.0f}%" for p in peaks),
-                # v3.5.0 — corroborating context from the former smberr_high
-                # Repair (merged in, not just deleted): empty string when
-                # smberr isn't elevated, so the translation can render this
-                # as an optional trailing clause.
-                "smberr_context": (
-                    f" (also: {smberr_count:,} SMBus errors observed, which "
-                    f"often correlates with this)" if smberr_elevated else ""
-                ),
+                # THE COUNT, NOT A SENTENCE (4.6.13). This was an English
+                # clause stitched into every language's text; the text now
+                # says what the number is, and "–" stands for a robot
+                # that does not report it.
+                "smberr": _smberr_text(data),
             },
         )
     else:
@@ -865,19 +948,21 @@ async def async_check_observed_zones(
     if data.grid_store is None:
         return
 
+    issue_id = f"observed_zones_detected_{entry.entry_id}"
     if data.grid_store.stuck_event_count > 0:
         # Local data exists — dismiss the issue if present
-        ir.async_delete_issue(hass, DOMAIN, "observed_zones_detected")
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
 
     ir.async_create_issue(
         hass,
         DOMAIN,
-        "observed_zones_detected",
+        issue_id,
         is_fixable=False,
         severity=ir.IssueSeverity.WARNING,
         translation_key="observed_zones_detected",
         translation_placeholders={
+            "name": entry.title,
             "zone_count": str(len(data.cloud_coordinator.observed_zone_centroids)),
         },
     )
@@ -970,7 +1055,7 @@ async def async_check_error_recurrence(
         worst_code, hass.config.language,
         prime=prime,
         sku=state.get("sku"),
-        clean_base=has_clean_base(state),
+        clean_base=capabilities.of_state(state).has_clean_base,
         robot_name=getattr(entry, "title", None),
     )
     label  = catalogue_entry.get("label",  f"Error {worst_code}")
@@ -1209,17 +1294,19 @@ async def async_check_stuck_pattern(
     data = config_entry.runtime_data
     gs = data.grid_store
     if gs is None:
-        _disarm(config_entry.entry_id, "stuck_pattern")
+        # No grid store says nothing about the pattern: leave the latch.
         return
 
-    patterns = gs.stuck_pattern()
+    # OF THE LAST HALF YEAR (4.8-14, #276): an old pattern ages out.
+    patterns = gs.stuck_pattern_details()
     if not patterns:
         _disarm(config_entry.entry_id, "stuck_pattern")
         return
 
-    # Find the cell with the most stuck events that has a pattern
-    worst_cell = max(patterns.keys(), key=gs.stuck_count)
-    weekday, hour = patterns[worst_cell]
+    # The cell with the most stucks in that time
+    worst_cell = max(patterns, key=lambda cell: patterns[cell]["count"])
+    worst = patterns[worst_cell]
+    weekday, hour = worst["slot"]
 
     # Resolve room name from UmfAligner when aligned
     room_name = "an unknown location"
@@ -1246,11 +1333,19 @@ async def async_check_stuck_pattern(
 
     _fire_once(
         hass, config_entry.entry_id, "stuck_pattern", EVENT_STUCK_PATTERN,
-        {
+        fingerprint=f"{worst_cell[0]},{worst_cell[1]}@{weekday},{hour}",
+        data={
             "entry_id": config_entry.entry_id,
             "name": config_entry.title,
             "room": room_name,
             "time": time_desc,
+            # HOW MANY AND HOW RECENT (4.8-14), so a reader can tell an
+            # old pattern from a fresh one: the stucks there in the last
+            # half year, and the date of the latest.
+            "count": worst["count"],
+            "last_stuck": datetime.date.fromordinal(
+                datetime.date(1970, 1, 1).toordinal() + worst["last_day"]
+            ).isoformat(),
         },
     )
     _LOGGER.debug(
@@ -1325,6 +1420,15 @@ def _smberr_elevated(data: Any) -> tuple[bool, int]:
     return smberr > _SMBERR_THRESHOLD, smberr
 
 
+def _smberr_text(data: Any) -> str:
+    """bbchg.smberr for the repair texts: the count, or "–" when the
+    robot does not report it."""
+    bbchg = data.roomba_reported_state().get("bbchg", {}) or {}
+    if "smberr" not in bbchg:
+        return "–"
+    return str(_safe_int_repairs(bbchg.get("smberr")))
+
+
 def _safe_int_repairs(val: Any, default: int = 0) -> int:
     """Convert val to int, returning default on TypeError/ValueError.
 
@@ -1361,8 +1465,10 @@ async def async_check_dock_health(
       nKnockoffs — unintended undocking (threshold: > 10)
       nAborts    — aborted charging sessions (threshold: > 20)
 
-    The issue fires when ANY counter exceeds its threshold and reports all
-    affected metrics.  Auto-resolves when all counters drop below thresholds.
+    The thresholds apply to each counter's INCREASE over the last
+    DOCK_WINDOW_DAYS days, not to the lifetime total (4.7.0b3): the issue
+    fires when any increase passes its threshold and resolves once the
+    window is quiet again or the contacts are marked cleaned.
 
     Gate: at least one of the three fields must be present in bbchg.
 
@@ -1392,18 +1498,38 @@ async def async_check_dock_health(
         )
         return
 
-    chatters: int = _safe_int_repairs(bbchg.get("nChatters"))
-    knockoffs: int = _safe_int_repairs(bbchg.get("nKnockoffs"))
-    aborts: int = _safe_int_repairs(bbchg.get("nAborts"))
+    totals = {
+        "nChatters": _safe_int_repairs(bbchg.get("nChatters")),
+        "nKnockoffs": _safe_int_repairs(bbchg.get("nKnockoffs")),
+        "nAborts": _safe_int_repairs(bbchg.get("nAborts")),
+    }
     issue_id = f"dock_contact_health_{config_entry.entry_id}"
 
-    smberr_elevated, smberr_count = _smberr_elevated(data)
+    # RISING, NOT HIGH (@kiwizznz, 4.7.0b3). The three counters are
+    # lifetime totals: they never go down, so a robot that once passed a
+    # threshold raised the issue at every dock for the rest of its life,
+    # with the same numbers, and wiping the contacts as the issue advises
+    # could not clear it. The thresholds now apply to the increase over
+    # the last DOCK_WINDOW_DAYS days; marking the contacts cleaned starts
+    # the count again. A robot seen for the first time has no increase.
+    store = getattr(data, "maintenance_store", None)
+    if not isinstance(store, MaintenanceStore):
+        return
+    increase, days, changed = store.note_dock_counters(totals, dt_util.now())
+    if changed:
+        await store.async_save(hass, config_entry.entry_id)
+    chatters = increase["nChatters"]
+    knockoffs = increase["nKnockoffs"]
+    aborts = increase["nAborts"]
+
+    smberr_elevated, _smberr = _smberr_elevated(data)
     threshold_divisor = 2 if smberr_elevated else 1
 
     _LOGGER.debug(
-        "dock_health check: chatters=%d knockoffs=%d aborts=%d "
-        "smberr_elevated=%s for %s",
-        chatters, knockoffs, aborts, smberr_elevated, config_entry.entry_id,
+        "dock_health check: +%d chatters, +%d knockoffs, +%d aborts in %d days "
+        "(lifetime %s), smberr_elevated=%s for %s",
+        chatters, knockoffs, aborts, days, totals, smberr_elevated,
+        config_entry.entry_id,
     )
 
     exceeded = (
@@ -1413,6 +1539,15 @@ async def async_check_dock_health(
     )
 
     if exceeded:
+        # THE LOG SAYS WHICH ROBOT, ONCE (4.6.12, @lloydbayley). With
+        # several robots the issue named none of them; it does now, and
+        # the log line is there to search for.
+        if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None:
+            _LOGGER.warning(
+                "%s: dock contact counters are rising (+%d chatters, "
+                "+%d knockoffs, +%d charge aborts in %d days); see Settings > Repairs",
+                config_entry.title, chatters, knockoffs, aborts, max(1, days),
+            )
         ir.async_create_issue(
             hass,
             DOMAIN,
@@ -1422,17 +1557,19 @@ async def async_check_dock_health(
             severity=ir.IssueSeverity.WARNING,
             translation_key="dock_contact_health",
             translation_placeholders={
+                "name": config_entry.title,
                 "chatters": str(chatters),
                 "knockoffs": str(knockoffs),
                 "aborts": str(aborts),
-                # v3.5.0 — corroborating context from the former smberr_high
-                # Repair (merged in, not just deleted); empty when smberr
-                # isn't elevated so the translation can render this as an
-                # optional trailing clause.
-                "smberr_context": (
-                    f" (also: {smberr_count:,} SMBus errors observed, which "
-                    f"often correlates with this)" if smberr_elevated else ""
-                ),
+                "days": str(max(1, days)),
+                "chatters_total": str(totals["nChatters"]),
+                "knockoffs_total": str(totals["nKnockoffs"]),
+                "aborts_total": str(totals["nAborts"]),
+                # THE COUNT, NOT A SENTENCE (4.6.13). This was an English
+                # clause stitched into every language's text; the text now
+                # says what the number is, and "–" stands for a robot
+                # that does not report it.
+                "smberr": _smberr_text(data),
             },
         )
     else:
@@ -1591,7 +1728,10 @@ def async_check_map_retrain_workflow(
             is_persistent=False,
             severity=ir.IssueSeverity.ERROR,
             translation_key="map_retrain_stuck",
-            translation_placeholders={"minutes": str(int(elapsed_minutes))},
+            translation_placeholders={
+                "name": config_entry.title,
+                "minutes": str(int(elapsed_minutes)),
+            },
         )
     elif elapsed_minutes >= MAP_RETRAIN_WARN_MINUTES:
         _fire_once(
@@ -2083,3 +2223,42 @@ async def async_check_core_roomba_conflict(hass: HomeAssistant) -> None:
         severity=ir.IssueSeverity.WARNING,
         translation_key="core_roomba_conflict",
     )
+
+
+def classic_on_cloud_issue_id(entry_id: str) -> str:
+    """The one issue a Classic robot set up over the cloud can have."""
+    return f"classic_robot_on_cloud_{entry_id}"
+
+
+def async_note_classic_on_cloud(
+    hass: HomeAssistant, config_entry: RoombaConfigEntry, *, refused: bool = False
+) -> None:
+    """Say that this Classic robot runs over the cloud, and how to move it.
+
+    Up to 4.6.5 the Vac and Combo Essential were set up as Prime robots,
+    over the cloud only; roombapy-prime 0.9.3 moved them to Classic, and
+    4.6.6 and 4.6.7 then refused such an entry outright -- which cost a
+    user an Essential that had worked. It runs as before now, and this
+    says the local connection is the better one.
+
+    `refused`: the cloud turned down the robot's status subscription, as
+    for @gloopy-purple-liquid's three Combo Essentials (#265). Commands
+    still arrive but the state stays where it was, so the same issue
+    turns from advice into the reason Home Assistant looks frozen.
+    """
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        classic_on_cloud_issue_id(config_entry.entry_id),
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR if refused else ir.IssueSeverity.WARNING,
+        translation_key=(
+            "classic_robot_cloud_refused" if refused else "classic_robot_on_cloud"
+        ),
+        translation_placeholders={"name": config_entry.title},
+    )
+
+
+def async_clear_classic_on_cloud(hass: HomeAssistant, entry_id: str) -> None:
+    """Drop the issue once the entry is no longer a Classic robot on the cloud."""
+    ir.async_delete_issue(hass, DOMAIN, classic_on_cloud_issue_id(entry_id))
