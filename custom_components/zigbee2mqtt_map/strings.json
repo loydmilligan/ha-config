@@ -1,0 +1,80 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zigbee2MQTT map",
+        "description": "Zigbee2MQTT instances found on the broker: {detected}. The base topic is the first part of every Zigbee2MQTT topic (default zigbee2mqtt).",
+        "data": {
+          "base_topic": "Zigbee2MQTT base topic"
+        }
+      }
+    },
+    "error": {
+      "invalid_topic": "A base topic cannot be empty or contain # or +."
+    },
+    "abort": {
+      "mqtt_missing": "The MQTT integration is not set up. Add it first, connected to the broker Zigbee2MQTT uses.",
+      "single_instance_allowed": "Only one Zigbee2MQTT map can be set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Zigbee2MQTT map",
+        "description": "Saving reloads the integration; open panels need a page reload.",
+        "data": {
+          "base_topic": "Zigbee2MQTT base topic",
+          "sidebar_title": "Sidebar title",
+          "require_admin": "Administrators only",
+          "z2m_url": "Zigbee2MQTT frontend (optional)"
+        },
+        "data_description": {
+          "base_topic": "The topic Zigbee2MQTT publishes under; found on the broker when the integration was set up.",
+          "sidebar_title": "Name of the panel in the sidebar.",
+          "require_admin": "Only administrators see the panel.",
+          "z2m_url": "Lets \"Z2M\" in the panel open a device's page in Zigbee2MQTT, in a drawer over the map.\n\nEnter the address of the **Zigbee2MQTT frontend** (not Home Assistant's) as your browser reaches it, with http:// or https://.\n\n**Home Assistant OS or Supervised:** the Zigbee2MQTT app's frontend port, e.g. http://homeassistant:8099. The port is off by default: Settings → Apps → Zigbee2MQTT → Configuration → Network → \"Show disabled ports\" → enter 8099 next to the frontend port → Save → restart the app.\n\n**Core or Container:** the address of your Zigbee2MQTT instance's frontend, e.g. http://192.168.1.10:8080.\n\nHome Assistant on https cannot embed a Zigbee2MQTT frontend on plain http; Ctrl-click then opens a tab."
+        }
+      }
+    },
+    "error": {
+      "invalid_topic": "A base topic cannot be empty or contain # or +."
+    }
+  },
+  "entity": {
+    "number": {
+      "background_hours": {
+        "name": "Background scan interval"
+      },
+      "viewing_minutes": {
+        "name": "Scan interval while viewing"
+      }
+    },
+    "switch": {
+      "routes": {
+        "name": "Pull routes"
+      },
+      "parallel": {
+        "name": "Use the networkmap_fast topic"
+      }
+    },
+    "button": {
+      "scan_now": {
+        "name": "Scan now"
+      }
+    },
+    "sensor": {
+      "last_scan": {
+        "name": "Last scan"
+      },
+      "mesh_connected": {
+        "name": "Mesh connected at LQI"
+      },
+      "mesh_redundant": {
+        "name": "Mesh redundant at LQI"
+      },
+      "mesh_ignored": {
+        "name": "Mesh routers ignored"
+      }
+    }
+  }
+}

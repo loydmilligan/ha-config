@@ -1,0 +1,4140 @@
+/**
+ * Aqara FP2 card for Home Assistant (esphome_fp2_ng), v2.
+ *
+ * Live radar map with zones, room boundaries, interference and entrance
+ * areas, moving people with trails, and an editor that saves the map to the
+ * sensor (needs the `set_map_config` API action, see docs/dashboard.md).
+ *
+ * Config:
+ *   type: custom:aqara-fp2-card
+ *   device: <device id>            # pick it in the visual editor
+ *   entity_prefix: sensor.fp2_x    # older alternative to `device`
+ *   title: Bedroom                 # default: the device name
+ *   auto_tracking: true            # turn Report Targets on while the card is shown
+ *   show_trails: true
+ *   show_grid: true
+ *   show_zone_labels: true
+ *   show_zone_list: true
+ *   display_mode: full             # full | zoomed (crop to the non-excluded area)
+ *   heatmap_range: 24h             # first range the heat map shows: 1h | 24h | 7d | 30d
+ *   service_prefix: fp2_bedroom    # only if the card can't find the device's actions
+ *   entities: { targets: sensor.x_targets, ... }   # only to override discovery
+ *
+ * The DOM is built with createElement/textContent only (no HTML strings).
+ */
+
+const CARD_VERSION = "2.5.5";
+const GRID = 14; // user grid: 14 x 14 cells of 0.5 m
+const MAX_ZONES = 30; // the radar's limit
+// The mount, as set_map_config takes it, and the radar column of user
+// column 0 for each (GRID_COL_OFFSETS in the component).
+const MOUNTS = [["wall", "Wall", "mdi:wall"], ["left_corner", "Left corner", "mdi:arrow-top-left"], ["right_corner", "Right corner", "mdi:arrow-top-right"]];
+const MOUNT_OFFSETS = { wall: 1, left_corner: 0, right_corner: 2 };
+// Objects on the map: type, name, icon, default width and height in quarter
+// metres. Positions and sizes are quarter metres in the radar grid.
+const OBJECT_TYPES = [
+  ["bed", "Bed", "mdi:bed", 6, 8], ["sofa", "Sofa", "mdi:sofa", 8, 4], ["chair", "Chair", "mdi:chair-rolling", 2, 2],
+  ["desk", "Desk", "mdi:desk", 6, 3], ["table", "Table", "mdi:table-furniture", 4, 4], ["tv", "TV", "mdi:television", 5, 1],
+  ["wardrobe", "Wardrobe", "mdi:wardrobe", 4, 2], ["door", "Door", "mdi:door", 4, 1], ["window", "Window", "mdi:window-closed-variant", 6, 1],
+  ["fan", "Fan", "mdi:fan", 2, 2], ["curtain", "Curtain", "mdi:curtains", 6, 1], ["plant", "Plant", "mdi:sprout", 2, 2],
+  ["other", "Other", "mdi:shape-outline", 2, 2],
+];
+const objectType = (t) => OBJECT_TYPES.find(([k]) => k === t) || OBJECT_TYPES[OBJECT_TYPES.length - 1];
+// "Add a bed", "Add a TV", "Add another object".
+const addObjectText = (k, l) => (k === "other" ? "Add another object" : `Add a ${k === "tv" ? l : l.toLowerCase()}`);
+const OBJECTS_MAX = 16;
+// What a type's shortcut does: [act, icon, label].
+const OBJECT_SHORTCUTS = {
+  bed: ["obj-zone", "mdi:vector-square-plus", "Make a zone from it"], sofa: ["obj-zone", "mdi:vector-square-plus", "Make a zone from it"],
+  chair: ["obj-zone", "mdi:vector-square-plus", "Make a zone from it"], desk: ["obj-zone", "mdi:vector-square-plus", "Make a zone from it"],
+  table: ["obj-zone", "mdi:vector-square-plus", "Make a zone from it"], door: ["obj-exit", "mdi:door-open", "Mark it as an entrance"],
+  fan: ["obj-interference", "mdi:signal-off", "Mark it as interference"], curtain: ["obj-interference", "mdi:signal-off", "Mark it as interference"],
+  plant: ["obj-interference", "mdi:signal-off", "Mark it as interference"],
+};
+// The guided setup: one step per part of the editor, in order.
+const GUIDE = [
+  { key: "name", title: "Name", text: "What is this sensor called? The name is Home Assistant's, shown on every dashboard." },
+  { key: "mount", tab: "sensor", title: "Mounting", text: "How is the sensor mounted? Pick the mount, and mirror it if people move the wrong way across the map." },
+  { key: "room", tab: "edge", tool: "room", title: "Room", text: "Drag the room's outline with Room, or press Auto-detect: one person walks to the far wall and along both side walls (about 30 s)." },
+  { key: "exit", tab: "exit", tool: "box", title: "Entrances", text: "Box the doorways people come in and out through." },
+  { key: "objects", tab: "objects", title: "Furniture", text: "Add the bed, sofa, desk and so on from the row above the map, so the map is easy to read (optional)." },
+  { key: "zones", tab: "zones", title: "Zones", text: "Add a zone for each area that needs its own presence, or pick a piece of furniture and use Make a zone from it." },
+  { key: "done", title: "Done", text: "Press Save and finish to store it all on the sensor." },
+];
+
+// Settings the Sensor tab can change (set_map_config "settings"): numbers
+// in cm with their ranges; the rest are picked from segments.
+const SETTING_NUMBERS = { sleep_bed_height: [1, 150], overhead_height: [150, 400], width: [50, 1000], length: [50, 1000] };
+const sameSetting = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const mountName = (m) => (/left/.test(m || "") ? "left_corner" : /right/.test(m || "") ? "right_corner" : "wall");
+const TRAIL_MS = 12000;
+const TRAIL_POINTS = 40;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const ZONE_COLORS = ["#4f8ef7", "#b46ee0", "#26a69a", "#f0a030", "#ec5f9a", "#5c6bc0", "#8bc34a", "#a1887f", "#26c6da", "#d4c22a"];
+const ZONE_COLOR_NAMES = ["Blue", "Purple", "Teal", "Orange", "Pink", "Indigo", "Green", "Brown", "Cyan", "Yellow"];
+// Zone types as in the Aqara app (sent to the radar as 0x0152), grouped by the
+// first number of Aqara's type ID: [key, name, the zone sensitivity Aqara
+// recommends]. Picking one sets the zone's sensitivity to that. The radar
+// itself only acts on Bed.
+const ZONE_TYPE_GROUPS = [
+  ["Living room", [["television_area", "Television area", 1], ["sofa_area", "Sofa area", 3], ["fitness_area", "Fitness area", 2],
+    ["entertainment_area", "Entertainment area", 2], ["reading_area", "Reading area", 3], ["storage_area", "Storage area", 1]]],
+  ["Balcony", [["cloth_drying_area", "Cloth drying area", 1], ["green_plant_area", "Green plant area", 1], ["leisure_area", "Leisure area", 1]]],
+  ["Bedroom", [["bed", "Bed", 3], ["dressing_table", "Dressing table", 3], ["closet", "Closet", 1], ["desk", "Desk", 3],
+    ["deck_chair", "Deck chair", 3], ["wardrobe", "Wardrobe", 1]]],
+  ["Dining room", [["dining_table", "Dining table", 3], ["refrigerator", "Refrigerator", 2], ["wine_cabinet", "Wine cabinet", 2]]],
+  ["Bathroom", [["shower_area", "Shower area", 2], ["bathtub_area", "Bathtub area", 3], ["toilet_area", "Toilet area", 3]]],
+  ["Kitchen", [["wash_basin", "Wash basin", 2], ["cooking_area", "Cooking area", 1]]],
+  ["Meeting room", [["conference_table", "Conference table", 3], ["negotiation_area", "Negotiation area", 3]]],
+  ["Office", [["office_cubicle", "Office cubicle", 2], ["rest_area", "Rest area", 3]]],
+  ["Hallway", [["stairs", "Stairs", 1], ["corridor", "Corridor", 1], ["intersection", "Intersection", 1]]],
+];
+const ZONE_TYPES = Object.fromEntries(ZONE_TYPE_GROUPS.flatMap(([, ts]) => ts.map(([k, name, sens]) => [k, { name, sens }])));
+const SENS_NAMES = ["", "Low", "Medium", "High"];
+const TARGET_COLORS = ["#ff9f1c", "#2ec4b6", "#e71d73", "#9b5de5", "#00bbf9", "#f15bb5", "#a7c957", "#fee440", "#ff595e", "#8ac926"];
+
+// 0x0117 byte 12 / 0x0154 posture values. FW1 starts every track at 2 and
+// switches to 1 once it sees the person sit down (docs/protocol.md); it never
+// sends 3.
+const POSTURES = {
+  1: { label: "sitting", icon: "mdi:seat-recline-normal" },
+  2: { label: "standing", icon: "mdi:human-handsdown" },
+  3: { label: "lying", icon: "mdi:bed" },
+};
+
+// Occupancy heat map (the sensor's occupancy_heatmap text sensor; format in
+// fp2_component.h). 25 cm cells: 32 radar half-columns by 28 rows (7 m),
+// time split by posture 0-3 (unknown, sitting, standing, lying).
+const HEAT_COLS = 32;
+const HEAT_ROWS = 28;
+const HEAT_CELLS = HEAT_COLS * HEAT_ROWS;
+// [key, label, seconds back]; "all" = everything kept (the Aqara FP2
+// integration's archive; the recorder only keeps its keep_days).
+const HEAT_RANGES = [
+  ["1h", "Last hour", 3600], ["24h", "Last 24 hours", 86400], ["7d", "Last 7 days", 7 * 86400], ["30d", "Last 30 days", 30 * 86400],
+  ["90d", "Last 90 days", 90 * 86400], ["1y", "Last year", 365 * 86400], ["all", "All history", null],
+];
+// Time of day and days of the week, in Home Assistant's time zone.
+const HEAT_TOD = [
+  ["all", "All day", null], ["morning", "Mornings (6–12)", [6, 7, 8, 9, 10, 11]], ["afternoon", "Afternoons (12–18)", [12, 13, 14, 15, 16, 17]],
+  ["evening", "Evenings (18–23)", [18, 19, 20, 21, 22]], ["night", "Nights (23–6)", [23, 0, 1, 2, 3, 4, 5]],
+];
+const HEAT_DAYS = [["all", "Every day", null], ["weekdays", "Weekdays", [0, 1, 2, 3, 4]], ["weekends", "Weekends", [5, 6]]];
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const HEAT_FILTERS = [["all", "All"], ["2", "Standing"], ["1", "Sitting"], ["3", "Lying"]];
+const HEAT_POSTURE_NAMES = ["posture unknown", "sitting", "standing", "lying"];
+// One-hue sequential ramp (6 bins, low to high). In dark mode it runs the
+// other way so near-zero recedes into the dark floor.
+const HEAT_RAMP = {
+  light: ["#b6d5f8", "#84b9f3", "#519ced", "#2370cd", "#1757ac", "#0e3d7e"],
+  dark: ["#1757ac", "#2370cd", "#338ced", "#6aabf1", "#9dc8f7", "#cce3fd"],
+};
+
+const LAYERS = {
+  zones: { label: "Zones", icon: "mdi:vector-square" },
+  edge: { label: "Excluded", icon: "mdi:border-none-variant", key: "edge_grid", yaml: "edge_grid" },
+  interference: { label: "Interference", icon: "mdi:signal-off", key: "interference_grid", yaml: "interference_grid" },
+  exit: { label: "Entrances", icon: "mdi:door-open", key: "exit_grid", yaml: "exit_grid" },
+  objects: { label: "Objects", icon: "mdi:sofa-outline" },
+  targets: { label: "People", icon: "mdi:account" },
+  trails: { label: "Trails", icon: "mdi:chart-timeline-variant" },
+};
+
+// role -> [domain, entity_id suffixes]
+const ROLES = {
+  targets: ["sensor", ["targets"]],
+  presence: ["binary_sensor", ["global_presence"]],
+  motion: ["binary_sensor", ["global_motion"]],
+  people: ["sensor", ["total_people"]],
+  report: ["switch", ["report_targets"]],
+  mode: ["select", ["operating_mode"]],
+  radar_state: ["sensor", ["radar_state"]],
+  light: ["sensor", ["ambient_light"]],
+  heart_rate: ["sensor", ["heart_rate"]],
+  respiration: ["sensor", ["respiration_rate"]],
+  sleep_state: ["sensor", ["sleep_state"]],
+  sleep_presence: ["binary_sensor", ["sleep_presence"]],
+  fall: ["binary_sensor", ["fall_detected"]],
+  heatmap: ["sensor", ["occupancy_heatmap"]],
+  radar_update: ["update", ["radar_firmware"]],
+  calibrate_edge: ["button", ["calibrate_room_boundaries"]],
+  delete_false_targets: ["button", ["delete_false_targets"]],
+  calibrate_interference: ["button", ["calibrate_interference"]],
+  clear_edge: ["button", ["clear_room_boundaries"]],
+  clear_interference: ["button", ["clear_interference"]],
+};
+
+// ---------- DOM helpers ----------
+
+function append(el, children) {
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false || c === "") continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+// HTML element. props: class, text, style {prop: value}, dataset, on<event>, attributes.
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  let tip = null;
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "text") el.textContent = v;
+    else if (k === "title") tip = String(v);
+    else if (k === "style") for (const [sk, sv2] of Object.entries(v)) el.style.setProperty(sk, sv2);
+    else if (k === "dataset") Object.assign(el.dataset, v);
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  append(el, children);
+  if (tip) setTip(el, tip);
+  return el;
+}
+
+// A title is shown by the card's own tooltip (_bindTips): on hover, on
+// keyboard focus and on press and hold, where the browser's title tooltip is
+// slow and never shows on a touch screen. An icon-only control also gets it
+// as its accessible name.
+function setTip(el, text) {
+  if (!text) {
+    delete el.dataset.tip;
+    return;
+  }
+  el.dataset.tip = text;
+  if (!el.hasAttribute("aria-label") && !el.textContent.trim()) el.setAttribute("aria-label", text);
+}
+
+// SVG element.
+function sv(tag, attrs, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "text") el.textContent = v;
+    else if (k === "style") for (const [sk, sv2] of Object.entries(v)) el.style.setProperty(sk, sv2);
+    else el.setAttribute(k, String(v));
+  }
+  return append(el, children);
+}
+
+const icon = (name) => h("ha-icon", { icon: name });
+
+// A floor-plan drawing of an object, in its own unrotated box (w x h cells,
+// the front towards +y: a bed's headboard, a sofa's back and a door's hinge
+// wall are at y = 0). The caller rotates it into place.
+function objectDrawing(type, w, h) {
+  const r = (x, y, rw, rh, cls, rx = 0.06) => sv("rect", { class: cls, x, y, width: Math.max(rw, 0.01), height: Math.max(rh, 0.01), rx });
+  const p = (d, cls) => sv("path", { class: cls, d });
+  const m = Math.min(w, h);
+  switch (type) {
+    case "bed": {
+      const head = Math.min(0.22, h * 0.15), pw = (w - 0.3) / 2;
+      const out = [r(0, 0, w, h, "o-body", 0.08), r(0, 0, w, head, "o-solid", 0.05)];
+      if (w >= 1.2) out.push(r(0.1, head + 0.08, pw, Math.min(0.35, h * 0.2), "o-soft"), r(0.2 + pw, head + 0.08, pw, Math.min(0.35, h * 0.2), "o-soft"));
+      else out.push(r(0.1, head + 0.08, w - 0.2, Math.min(0.35, h * 0.2), "o-soft"));
+      out.push(p(`M0.06 ${h * 0.55}H${w - 0.06}`, "o-line"));
+      return out;
+    }
+    case "sofa": {
+      const back = Math.min(0.25, h * 0.3), arm = Math.min(0.22, w * 0.15);
+      const out = [r(0, 0, w, h, "o-body", 0.1), r(0, 0, w, back, "o-solid", 0.08), r(0, 0, arm, h, "o-solid", 0.08), r(w - arm, 0, arm, h, "o-solid", 0.08)];
+      const seats = Math.max(1, Math.round((w - 2 * arm) / 0.8));
+      for (let i = 1; i < seats; i++) out.push(p(`M${arm + (i * (w - 2 * arm)) / seats} ${back}V${h - 0.06}`, "o-line"));
+      return out;
+    }
+    case "chair":
+      return [r(0.05, 0.05, w - 0.1, h - 0.1, "o-body", 0.1), r(0.05, 0.05, w - 0.1, Math.min(0.14, h * 0.25), "o-solid", 0.06)];
+    case "desk":
+      return [r(0, 0, w, h, "o-body", 0.04), r(w * 0.3, 0.06, w * 0.4, Math.min(0.08, h * 0.15), "o-solid", 0.02), p(`M${w * 0.42} ${h * 0.62}h${w * 0.16}`, "o-line")];
+    case "table":
+      return w / h > 0.8 && w / h < 1.25
+        ? [sv("ellipse", { class: "o-body", cx: w / 2, cy: h / 2, rx: w / 2, ry: h / 2 }), sv("ellipse", { class: "o-line", cx: w / 2, cy: h / 2, rx: w * 0.32, ry: h * 0.32 })]
+        : [r(0, 0, w, h, "o-body", 0.08), r(0.12, 0.12, w - 0.24, h - 0.24, "o-line", 0.05)];
+    case "tv":
+      return [r(0, 0, w, h, "o-solid", 0.03), p(`M${w * 0.35} ${h}h${w * 0.3}`, "o-line")];
+    case "wardrobe":
+      return [r(0, 0, w, h, "o-body", 0.03), p(`M${w / 2} 0.04V${h - 0.04}`, "o-line"),
+        p(`M${w / 2 - 0.08} ${h * 0.45}v${h * 0.1}M${w / 2 + 0.08} ${h * 0.45}v${h * 0.1}`, "o-line")];
+    case "door": {
+      // The leaf open at 90 degrees from the hinge (x = 0), and its swing.
+      return [r(0, 0, w, Math.min(h, 0.12), "o-gap", 0), p(`M0 0V${w}`, "o-leaf"), p(`M0 ${w}A${w} ${w} 0 0 0 ${w} 0`, "o-swing")];
+    }
+    case "window":
+      return [r(0, 0, w, h, "o-glass", 0), p(`M0 ${h / 2}H${w}M${w / 2} 0V${h}`, "o-line")];
+    case "fan": {
+      const c = m / 2, b = m * 0.42;
+      const blades = [0, 120, 240].map((a) => {
+        const t = (a * Math.PI) / 180;
+        return sv("ellipse", { class: "o-soft", cx: w / 2 + Math.cos(t) * b * 0.5, cy: h / 2 + Math.sin(t) * b * 0.5, rx: b * 0.5, ry: b * 0.18,
+          transform: `rotate(${a} ${w / 2 + Math.cos(t) * b * 0.5} ${h / 2 + Math.sin(t) * b * 0.5})` });
+      });
+      return [sv("circle", { class: "o-body", cx: w / 2, cy: h / 2, r: c }), ...blades, sv("circle", { class: "o-solid", cx: w / 2, cy: h / 2, r: m * 0.1 })];
+    }
+    case "curtain": {
+      const n = Math.max(2, Math.round(w / 0.3)), step = w / n, amp = Math.min(h, 0.2) * 0.6;
+      let d = `M0 ${h / 2}`;
+      for (let i = 0; i < n; i++) d += `q${step / 4} ${i % 2 ? amp : -amp} ${step / 2} 0t${step / 2} 0`;
+      return [p(`M0 0.02H${w}`, "o-line"), p(d, "o-wave")];
+    }
+    case "plant": {
+      const c = m / 2;
+      const leaves = [0, 72, 144, 216, 288].map((a) =>
+        sv("ellipse", { class: "o-leafy", cx: w / 2, cy: h / 2 - c * 0.45, rx: c * 0.22, ry: c * 0.45, transform: `rotate(${a} ${w / 2} ${h / 2})` }));
+      return [sv("circle", { class: "o-body", cx: w / 2, cy: h / 2, r: c }), ...leaves];
+    }
+    default:
+      return [r(0, 0, w, h, "o-body", 0.08)];
+  }
+}
+
+// Home Assistant's slugify(): strip accents and apostrophes, lowercase,
+// everything else to "_".
+const slugify = (v) =>
+  String(v ?? "")
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+
+// ---------- grid helpers ----------
+
+const emptyCells = () => Array.from({ length: GRID }, () => Array(GRID).fill(false));
+const cloneCells = (c) => c.map((r) => r.slice());
+const sameCells = (a, b) => a.every((r, y) => r.every((v, x) => v === b[y][x]));
+const countCells = (c) => c.reduce((n, r) => n + r.filter(Boolean).length, 0);
+// Copies b into a in place: the editor keeps references to its grids.
+const copyCellsInto = (a, b) => a.forEach((r, y) => r.forEach((_, x) => (r[x] = b[y][x])));
+// base with the rectangle between two cells set to value (the Box tool).
+const rectCells = (base, [x0, y0], [x1, y1], value) => {
+  const out = cloneCells(base);
+  for (let y = Math.min(y0, y1); y <= Math.max(y0, y1); y++)
+    for (let x = Math.min(x0, x1); x <= Math.max(x0, x1); x++) out[y][x] = value;
+  return out;
+};
+// base moved by (dx, dy) cells, held back so nothing painted leaves the grid
+// (the Move tool).
+const shiftCells = (base, dx, dy) => {
+  let minX = GRID, maxX = -1, minY = GRID, maxY = -1;
+  base.forEach((r, y) => r.forEach((v, x) => {
+    if (v) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+  }));
+  if (maxX < 0) return cloneCells(base);
+  dx = Math.max(-minX, Math.min(GRID - 1 - maxX, dx));
+  dy = Math.max(-minY, Math.min(GRID - 1 - maxY, dy));
+  const out = emptyCells();
+  base.forEach((r, y) => r.forEach((v, x) => { if (v) out[y + dy][x + dx] = true; }));
+  return out;
+};
+// " · 2 people" for a zone's live occupancy, or "".
+const liveText = (z) => (z.people ? ` · ${z.people} ${z.people === 1 ? "person" : "people"}` : z.occupied ? " · occupied" : "");
+
+// 56-hex card format (radar row words 0-13, bit 15 = radar column 0) <-> user cells.
+function hexToCells(hex, off) {
+  const cells = emptyCells();
+  if (typeof hex !== "string" || hex.length < GRID * 4) return cells;
+  for (let y = 0; y < GRID; y++) {
+    const word = parseInt(hex.substr(y * 4, 4), 16) || 0;
+    for (let x = 0; x < GRID; x++) cells[y][x] = ((word >> (15 - (x + off))) & 1) === 1;
+  }
+  return cells;
+}
+
+// Keeps the radar columns outside the user window as they were in `orig`.
+function cellsToHex(cells, off, orig) {
+  let windowMask = 0;
+  for (let x = 0; x < GRID; x++) windowMask |= 1 << (15 - (x + off));
+  let out = "";
+  for (let y = 0; y < GRID; y++) {
+    const prev = typeof orig === "string" && orig.length >= GRID * 4 ? parseInt(orig.substr(y * 4, 4), 16) || 0 : 0;
+    let word = prev & ~windowMask & 0xffff;
+    for (let x = 0; x < GRID; x++) if (cells[y][x]) word |= 1 << (15 - (x + off));
+    out += word.toString(16).padStart(4, "0");
+  }
+  return out;
+}
+
+const cellsToYaml = (cells) => cells.map((r) => r.map((v) => (v ? "X" : ".")).join("")).join("\n");
+
+// A zone added in the map editor, as YAML for the device config: the zone and
+// the four entities the card uses, indented to go under `zones:` after the
+// existing zones (a zone's radar ID is its position in the list). Names are
+// double-quoted (a JSON string is valid YAML); an ID can't start with a digit.
+function zoneYaml(label, cells, sensitivity, type) {
+  const name = label.trim() || "New Zone";
+  const slug = slugify(name) || "new";
+  const id = /^[a-z_]/.test(slug) ? `${slug}_zone` : `zone_${slug}`;
+  const q = (v) => JSON.stringify(v);
+  return [
+    `- id: ${id}`,
+    `  name: ${q(name)}`,
+    ...(type ? [`  type: ${type}`] : []),
+    `  presence_sensitivity: ${["low", "medium", "high"][sensitivity - 1] || "medium"}`,
+    "  grid: |-",
+    cellsToYaml(cells).replace(/^/gm, "    "),
+    "  presence:",
+    `    name: ${q(`${name} Presence`)}`,
+    "  motion:",
+    `    name: ${q(`${name} Motion`)}`,
+    "  zone_people_count:",
+    `    name: ${q(`${name} People Count`)}`,
+    "  posture:",
+    `    name: ${q(`${name} Posture`)}`,
+  ].join("\n").replace(/^/gm, "    ");
+}
+
+// Path of unit squares for every set cell, the outline between set and unset
+// cells, and an X in every set cell.
+function cellsPath(cells) {
+  let d = "";
+  for (let y = 0; y < GRID; y++) for (let x = 0; x < GRID; x++) if (cells[y][x]) d += `M${x} ${y}h1v1h-1z`;
+  return d;
+}
+function outlinePath(cells) {
+  const on = (x, y) => x >= 0 && y >= 0 && x < GRID && y < GRID && cells[y][x];
+  let d = "";
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++) {
+      if (!cells[y][x]) continue;
+      if (!on(x, y - 1)) d += `M${x} ${y}h1`;
+      if (!on(x, y + 1)) d += `M${x} ${y + 1}h1`;
+      if (!on(x - 1, y)) d += `M${x} ${y}v1`;
+      if (!on(x + 1, y)) d += `M${x + 1} ${y}v1`;
+    }
+  return d;
+}
+// The room's walls as the boundary found by Auto-detect (or drawn) gives
+// them: the sides of open cells that meet an excluded one. The grid's own
+// edge is not a wall.
+function wallsPath(edge) {
+  const ex = (x, y) => x >= 0 && y >= 0 && x < GRID && y < GRID && edge[y][x];
+  let d = "";
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++) {
+      if (edge[y][x]) continue;
+      if (ex(x, y - 1)) d += `M${x} ${y}h1`;
+      if (ex(x, y + 1)) d += `M${x} ${y + 1}h1`;
+      if (ex(x - 1, y)) d += `M${x} ${y}v1`;
+      if (ex(x + 1, y)) d += `M${x + 1} ${y}v1`;
+    }
+  return d;
+}
+function crossPath(cells) {
+  let d = "";
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++) if (cells[y][x]) d += `M${x + 0.25} ${y + 0.25}l0.5 0.5M${x + 0.75} ${y + 0.25}l-0.5 0.5`;
+  return d;
+}
+
+function decodeTargets(b64) {
+  if (!b64 || b64 === "unknown" || b64 === "unavailable") return [];
+  try {
+    const bin = atob(b64);
+    const b = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const i16 = (o) => {
+      const v = (b[o] << 8) | b[o + 1];
+      return v > 32767 ? v - 65536 : v;
+    };
+    const out = [];
+    for (let i = 0; i < (b[0] || 0); i++) {
+      const o = 1 + i * 14;
+      if (o + 14 > b.length) break;
+      // 0x0117 record: id, x/y cm, [5-6] 0, [7-8] speed*100, [11] flag,
+      // [12] posture (0xFF = none), [13] zone id.
+      out.push({ id: b[o], x: i16(o + 1), y: i16(o + 3), speed: i16(o + 7), posture: b[o + 12], zone: b[o + 13] });
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+// One heat-map summary: [{cell, posture, secs}], or null if it isn't one.
+function decodeHeat(b64) {
+  if (!b64 || b64 === "unknown" || b64 === "unavailable") return null;
+  try {
+    const b = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    if (b.length < 4 || b[0] !== 1) return null;
+    const out = [];
+    for (let o = 4; o + 3 <= b.length; o += 3) {
+      const w = (b[o] << 16) | (b[o + 1] << 8) | b[o + 2];
+      const cell = w >>> 14;
+      if (cell < HEAT_CELLS) out.push({ cell, posture: (w >> 12) & 3, secs: w & 0xfff });
+    }
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+function fmtDuration(secs) {
+  const s = Math.round(secs);
+  if (s < 60) return `${s} s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  const hrs = Math.floor(m / 60), mm = m % 60;
+  if (hrs < 24) return mm ? `${hrs} h ${mm} min` : `${hrs} h`;
+  const d = Math.floor(hrs / 24), hh = hrs % 24;
+  return hh ? `${d} d ${hh} h` : `${d} d`;
+}
+
+class AqaraFP2Card extends HTMLElement {
+  static getConfigElement() {
+    return document.createElement("aqara-fp2-card-editor");
+  }
+
+  static getStubConfig(hass) {
+    const ent = Object.values(hass?.entities || {}).find(
+      (e) => e.platform === "esphome" && /^sensor\..+_targets$/.test(e.entity_id) && e.device_id,
+    );
+    return ent ? { device: ent.device_id } : { entity_prefix: "sensor.fp2" };
+  }
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._mapConfig = null;
+    this._mapError = null;
+    this._layers = { zones: true, edge: true, interference: true, exit: true, objects: true, targets: true, trails: true };
+    this._trails = new Map();
+    this._targetEls = new Map();
+    this._edit = null;
+    this._selectedTarget = null;
+    this._lastUpdate = 0;
+    this._pending = null;
+    this._actionLookups = new Map(); // device id -> { pending } or { answered, prefix, at }
+    // The device's entities by the name the YAML gave them, from the Aqara FP2
+    // integration: zone entities stay found after a rename in Home Assistant.
+    this._zoneEntities = new Map(); // device id -> { pending, entities } or { entities, at }
+    // Zones added in the map editor. The sensor can't store them (zones and
+    // their entities are built into the firmware), so they stay here until
+    // the page reloads or a zone with the same name arrives from the sensor.
+    this._draftZones = [];
+    this._view = "live";
+    this._heat = { range: "24h", filter: "all", tod: "all", days: "all", zone: "room", loading: false, error: null, data: null, key: null,
+      fetchedAt: 0, lastSeen: null, hover: null, source: null, rows: null, rowsKey: null };
+  }
+
+  setConfig(config) {
+    if (!config || (!config.device && !config.entity_prefix && !config.entities?.targets)) {
+      throw new Error("Pick the FP2 device (or set entity_prefix)");
+    }
+    const changed = JSON.stringify(config) !== JSON.stringify(this._config);
+    this._config = { ...config };
+    this._layers.trails = config.show_trails !== false;
+    if (HEAT_RANGES.some(([k]) => k === config.heatmap_range)) this._heat.range = config.heatmap_range;
+    if (changed) {
+      this._resolved = null;
+      this._mapConfig = null;
+      this._mapError = null;
+      this._built = false;
+      if (this._hass) this._update(true);
+    }
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._built) {
+      this._update(true);
+      return;
+    }
+    const wait = 200 - (Date.now() - this._lastUpdate);
+    if (wait > 0) {
+      if (!this._pending)
+        this._pending = setTimeout(() => {
+          this._pending = null;
+          this._update();
+        }, wait);
+      return;
+    }
+    this._update();
+  }
+
+  connectedCallback() {
+    if (this._config.auto_tracking && this._hass) this._setTracking(true, true);
+    if (this._edit) this._watchWindow(true);
+    // A scroll moves the page under the tooltip: hide it.
+    this._onTipScroll ??= () => this._hideTip?.();
+    window.addEventListener("scroll", this._onTipScroll, { capture: true, passive: true });
+  }
+
+  disconnectedCallback() {
+    if (this._onTipScroll) window.removeEventListener("scroll", this._onTipScroll, { capture: true });
+    this._hideTip?.();
+    this._stopCalibTimers();
+    clearTimeout(this._refetchSoon);
+    clearTimeout(this._refetchLate);
+    if (this._pending) clearTimeout(this._pending);
+    this._pending = null;
+    if (this._autoTracked) this._setTracking(false, true);
+    if (this._edit) this._writeStash();
+    this._watchWindow(false);
+  }
+
+  getCardSize() {
+    return 9;
+  }
+
+  getGridOptions() {
+    return { columns: 12, rows: "auto", min_columns: 6 };
+  }
+
+  // ---------- entity and action discovery ----------
+
+  _resolve() {
+    const hass = this._hass;
+    const cfg = this._config;
+    const regEntities = hass.entities || {};
+    if (this._resolved && this._resolved.reg === regEntities && this._resolved.map === this._mapConfig) return this._resolved;
+
+    let deviceId = cfg.device || null;
+    let candidates = [];
+    const legacyBase = cfg.entity_prefix ? cfg.entity_prefix.replace(/^[^.]+\./, "") : null;
+    if (!deviceId && legacyBase) {
+      const t = regEntities[`sensor.${legacyBase}_targets`];
+      if (t?.device_id) deviceId = t.device_id;
+    }
+    if (deviceId) {
+      candidates = Object.values(regEntities)
+        .filter((e) => e.device_id === deviceId)
+        .map((e) => e.entity_id);
+    }
+    if (!candidates.length && legacyBase) {
+      candidates = Object.keys(hass.states).filter((id) => id.split(".")[1]?.startsWith(`${legacyBase}_`));
+    }
+
+    const find = (domain, suffixes) =>
+      candidates.find((id) => id.startsWith(`${domain}.`) && suffixes.some((s) => id.endsWith(`_${s}`) || id === `${domain}.${s}`)) ||
+      null;
+    const roles = {};
+    for (const [role, [domain, suffixes]] of Object.entries(ROLES)) {
+      roles[role] = cfg.entities?.[role] || find(domain, suffixes) || (legacyBase ? `${domain}.${legacyBase}_${suffixes[0]}` : null);
+    }
+
+    // Zone entities: the names the sensor reports are the YAML names. The
+    // integration maps them to entity IDs; without it, match friendly names.
+    const yamlNamed = deviceId ? this._zoneEntities.get(deviceId)?.entities : null;
+    const byName = (domain, name) => {
+      if (!name) return null;
+      const known = yamlNamed?.[name]?.entity_id;
+      if (known && known.startsWith(`${domain}.`)) return known;
+      const lname = name.toLowerCase();
+      const slug = slugify(name);
+      return (
+        candidates.find((id) => id.startsWith(`${domain}.`) && (hass.states[id]?.attributes?.friendly_name || "").toLowerCase().endsWith(lname)) ||
+        candidates.find((id) => id.startsWith(`${domain}.`) && id.endsWith(`_${slug}`)) ||
+        (legacyBase ? `${domain}.${legacyBase}_${slug}` : null)
+      );
+    };
+    const zones = (this._mapConfig?.zones || []).map((z, i) => {
+      const names = z.entities || { presence: z.name };
+      return {
+        index: z.index ?? i,
+        presence: byName("binary_sensor", names.presence),
+        motion: byName("binary_sensor", names.motion),
+        people: byName("sensor", names.people),
+        posture: byName("sensor", names.posture),
+      };
+    });
+
+    const device = deviceId ? hass.devices?.[deviceId] : null;
+    this._resolved = {
+      reg: regEntities,
+      map: this._mapConfig,
+      deviceId,
+      device,
+      roles,
+      zones,
+      servicePrefix: this._servicePrefix(deviceId, device, roles.targets, legacyBase),
+    };
+    return this._resolved;
+  }
+
+  // The device's map actions are esphome.<node name>_get_map_config. The
+  // Aqara FP2 integration reads the node name from the ESPHome config entry
+  // (_lookupActions), and its answer is final: a guess could pick another
+  // FP2's actions, and the editor would save to that unit. Without the
+  // integration, the prefix is guessed from the device and entity names,
+  // which a renamed device may no longer match.
+  _servicePrefix(deviceId, device, targetsId, legacyBase) {
+    if (this._config.service_prefix) return this._config.service_prefix;
+    const looked = deviceId ? this._actionLookups.get(deviceId) : null;
+    if (looked?.pending) return null;
+    if (looked?.answered) return looked.prefix;
+    const services = Object.keys(this._hass.services?.esphome || {});
+    const prefixes = services.filter((s) => s.endsWith("_get_map_config")).map((s) => s.slice(0, -"_get_map_config".length));
+    const guesses = [device?.name, device?.name_by_user, legacyBase].filter(Boolean).map(slugify);
+    for (const g of guesses) if (prefixes.includes(g)) return g;
+    const objectId = targetsId ? targetsId.split(".")[1] : "";
+    const byEntity = prefixes.find((p) => objectId.startsWith(`${p}_`));
+    if (byEntity) return byEntity;
+    return prefixes.length === 1 ? prefixes[0] : guesses[0] || null;
+  }
+
+  _hasService(action) {
+    const p = this._resolve().servicePrefix;
+    return !!(p && this._hass.services?.esphome?.[`${p}_${action}`]);
+  }
+
+  // Asks the integration once per device which actions are the device's, then
+  // fetches the map. True while the answer is pending. No answer (the card on
+  // its own, or an older integration) leaves the guess in _servicePrefix.
+  _lookupActions(r) {
+    if (this._config.service_prefix || !r.deviceId || !this._hass.callWS) return false;
+    const known = this._actionLookups.get(r.deviceId);
+    if (known) return !!known.pending;
+    this._actionLookups.set(r.deviceId, { pending: true });
+    this._resolved = null;
+    this._hass
+      .callWS({ type: "aqara_fp2/map_actions", device_id: r.deviceId })
+      .then(
+        (res) => ({ answered: true, prefix: res?.prefix || null }),
+        () => ({ answered: false, prefix: null })
+      )
+      .then((answer) => {
+        this._actionLookups.set(r.deviceId, { ...answer, at: Date.now() });
+        this._resolved = null;
+        this._fetchMap();
+      });
+    return true;
+  }
+
+  // Asks the integration for the device's entities by YAML name (again when
+  // force is set, after each map fetch and after naming a zone's entities).
+  _lookupZoneEntities(deviceId, force) {
+    if (!deviceId || !this._hass.callWS) return;
+    const known = this._zoneEntities.get(deviceId);
+    if (known && (known.pending || !force)) return;
+    this._zoneEntities.set(deviceId, { pending: true, entities: known?.entities || null });
+    this._hass
+      .callWS({ type: "aqara_fp2/zone_entities", device_id: deviceId })
+      .then(
+        (res) => res?.entities || null,
+        () => known?.entities || null
+      )
+      .then((entities) => {
+        this._zoneEntities.set(deviceId, { entities, at: Date.now() });
+        this._resolved = null;
+        if (this._built) this._update(true);
+      });
+  }
+
+  // A spare zone (zone_slots) is in use once it has cells or its own name.
+  _slotInUse(ez) {
+    return !!ez.adding || countCells(ez.cells) > 0 || (!!ez.label.trim() && ez.label.trim() !== ez.yamlLabel);
+  }
+
+  // The zone the editor selects when the current one goes: the first one in
+  // use, else a new (YAML) zone, else none (-1). Never an unused spare zone,
+  // which is hidden: painting it would claim it unnamed.
+  _fallbackZone(e) {
+    const inUse = e.zones.findIndex((z) => !z.slot || this._slotInUse(z));
+    if (inUse >= 0) return inUse;
+    return e.drafts.length ? e.zones.length : -1;
+  }
+
+  // Drops an answer older than maxAge so the next fetch asks again: the node
+  // may have been renamed while the card is open.
+  _forgetLookup(deviceId, maxAge) {
+    const known = deviceId ? this._actionLookups.get(deviceId) : null;
+    if (!known || known.pending || Date.now() - known.at < maxAge) return false;
+    this._actionLookups.delete(deviceId);
+    this._resolved = null;
+    return true;
+  }
+
+  async _fetchMap() {
+    if (this._fetching || this._edit) return;
+    let r = this._resolve();
+    if (this._lookupActions(r)) return;
+    if (!this._hasService("get_map_config")) {
+      if (this._forgetLookup(r.deviceId, 60000)) {
+        r = this._resolve();
+        if (this._lookupActions(r)) return;
+      }
+      this._mapError = "missing_get";
+      this._lastFetch = Date.now();
+      return;
+    }
+    this._fetching = true;
+    this._lastFetch = Date.now();
+    try {
+      const res = await this._hass.callService("esphome", `${r.servicePrefix}_get_map_config`, {}, undefined, false, true);
+      this._mapConfig = res?.response || {};
+      this._mapError = null;
+      this._resolved = null;
+      this._lookupZoneEntities(r.deviceId, true);
+      this._renderStatic(true);
+      this._update();
+    } catch (e) {
+      this._mapError = "fetch_failed";
+      console.warn("[FP2 card] get_map_config failed", e);
+    } finally {
+      this._fetching = false;
+    }
+  }
+
+  _state(id) {
+    return id ? this._hass.states[id] : undefined;
+  }
+
+  _setTracking(on, auto) {
+    const id = this._resolve().roles.report;
+    const st = this._state(id);
+    if (!st) return;
+    if (on && st.state === "off") {
+      this._hass.callService("switch", "turn_on", { entity_id: id });
+      if (auto) this._autoTracked = true;
+    } else if (!on && st.state === "on" && (!auto || this._autoTracked)) {
+      this._hass.callService("switch", "turn_off", { entity_id: id });
+      this._autoTracked = false;
+    }
+  }
+
+  _moreInfo(entityId) {
+    if (!entityId) return;
+    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+  }
+
+  // ---------- auto-detect (room boundaries, interference) ----------
+
+  // Follow one run: press the button (or follow a press made elsewhere),
+  // poll the map every 2 s until the sensor reports the result.
+  _startCalibration(kind, press) {
+    const r = this._resolve();
+    const key = LAYERS[kind].key;
+    this._stopCalibTimers();
+    this._calib = { kind, key, prevHex: this._mapConfig?.[key] ?? null, startedAt: Date.now(), status: null, polledAt: 0, finished: false, result: null, legacy: false };
+    if (press) {
+      const id = r.roles[kind === "edge" ? "calibrate_edge" : "calibrate_interference"];
+      if (id) this._hass.callService("button", "press", { entity_id: id });
+    }
+    this._calibPoll = setTimeout(() => this._pollCalibration(), 1500);
+    this._calibTick = setInterval(() => this._renderCalib(), 1000);
+    this._renderCalib();
+  }
+
+  _stopCalibTimers() {
+    clearTimeout(this._calibPoll);
+    clearInterval(this._calibTick);
+    this._calibPoll = this._calibTick = null;
+  }
+
+  async _pollCalibration() {
+    const c = this._calib;
+    if (!c || c.finished || !this._hass) return;
+    const r = this._resolve();
+    let res = null;
+    try {
+      res = (await this._hass.callService("esphome", `${r.servicePrefix}_get_map_config`, {}, undefined, false, true))?.response || null;
+    } catch (err) {
+      console.warn("[FP2 card] get_map_config during Auto-detect failed", err);
+    }
+    if (this._calib !== c) return;
+    const elapsed = Date.now() - c.startedAt;
+    if (res) {
+      const st = res.calibration?.[c.kind] || null;
+      c.legacy = !res.calibration;
+      c.status = st;
+      c.frameMs = res.calibration?.frame_ms || c.frameMs;
+      c.polledAt = Date.now();
+      // A result from this run: done after it started (not an earlier run's).
+      const thisRun = st && (st.state === "done" || st.state === "no_result") && (st.age_ms ?? Infinity) < elapsed + 1000;
+      if (thisRun) return this._finishCalibration(res, st);
+      if (c.legacy && (res[c.key] ?? null) !== c.prevHex) return this._finishCalibration(res, { state: "done" });
+      if (c.legacy && elapsed > (c.kind === "edge" ? 60000 : 30000)) return this._finishCalibration(res, { state: "done", unchanged: true });
+    }
+    if (elapsed > 150000) return this._finishCalibration(res, { state: "no_result", reason: "no answer from the sensor" });
+    this._calibPoll = setTimeout(() => this._pollCalibration(), 2000);
+    this._renderCalib();
+  }
+
+  _finishCalibration(res, st) {
+    const c = this._calib;
+    this._stopCalibTimers();
+    c.finished = true;
+    c.status = st;
+    const off = this._off;
+    if (st.state === "done" && res) {
+      const fresh = hexToCells(res[c.key], off), prev = hexToCells(c.prevHex, off);
+      const added = fresh.map((row, y) => row.map((v, x) => v && !prev[y][x]));
+      c.result = { cells: st.cells ?? countCells(fresh), total: st.cells_total, added: countCells(added) ? added : null, addedCount: countCells(added), unchanged: !!st.unchanged };
+      const e = this._edit;
+      if (e) {
+        // The result is on the sensor already: make it the editor's starting
+        // point, so Save doesn't see it as a change made elsewhere. Edits
+        // made to that layer meanwhile are kept.
+        const untouched = sameCells(e.layers[c.kind], e.orig.layers[c.kind]);
+        e.baseMap = { ...e.baseMap, [c.key]: res[c.key] };
+        this._mapConfig = { ...this._mapConfig, [c.key]: res[c.key] };
+        e.orig.layers[c.kind] = cloneCells(fresh);
+        if (untouched) e.layers[c.kind] = cloneCells(fresh);
+        e.rev++;
+        this._renderEditor();
+      } else {
+        this._mapConfig = res;
+      }
+    }
+    this._renderStatic(true);
+    this._renderCalib();
+  }
+
+  // Put back the grid the sensor had before the run.
+  async _calibUndo() {
+    const c = this._calib;
+    if (!c) return;
+    const e = this._edit;
+    if (e) {
+      this._record();
+      e.layers[c.kind] = hexToCells(c.prevHex, this._off);
+      e.rev++;
+      this._calib = null;
+      this._renderStatic(true);
+      this._renderEditor();
+      this._renderCalib();
+      this._toast("The previous grid is back in the editor. Press Save to store it.");
+      return;
+    }
+    const r = this._resolve();
+    try {
+      await this._hass.callService("esphome", `${r.servicePrefix}_set_map_config`, { config: JSON.stringify({ [c.key]: c.prevHex ?? "" }) }, undefined, false, true);
+      this._toast("The previous grid is back on the sensor");
+    } catch (err) {
+      this._toast(`Couldn't put it back: ${err?.message || err}`);
+    }
+    this._calib = null;
+    this._fetchMap();
+    this._renderCalib();
+  }
+
+  _renderCalib() {
+    const el = this._els?.calib;
+    if (!el) return;
+    const c = this._calib;
+    if (!c) {
+      el.hidden = true;
+      el.replaceChildren();
+      return;
+    }
+    el.hidden = false;
+    const edge = c.kind === "edge";
+    const what = edge ? "room boundaries" : "interference";
+    const st = c.status || {};
+    const kids = [];
+    if (!c.finished) {
+      const frames = st.frames, done = Math.min(st.frames_done ?? 0, frames ?? 0);
+      // Time left from the sensor's own frame count, counted down between polls.
+      const since = c.polledAt ? Date.now() - c.polledAt : 0;
+      const left = st.remaining_ms != null ? Math.max(0, st.remaining_ms - since) : null;
+      // Share of the run's frames done, counted on between polls.
+      const pct = !frames ? null
+        : Math.min(99, Math.round(100 * (left != null && c.frameMs ? 1 - left / (frames * c.frameMs) : done / frames)));
+      const elapsed = Math.round((Date.now() - c.startedAt) / 1000);
+      kids.push(h("div", { class: "calib-head" }, icon("mdi:auto-fix"),
+        h("b", { text: st.state === "running" ? `Detecting ${what}` : `Starting Auto-detect (${what})` }),
+        h("span", { class: "spacer" }),
+        h("span", { class: "calib-time", text: left != null && st.state === "running" ? `about ${Math.ceil(left / 1000)} s left` : `${elapsed} s` })));
+      kids.push(h("div", { class: "calib-text", text: edge
+        ? "One person walks to the far wall and along both side walls, into the corners. Everyone else stays out: the sensor follows one person."
+        : "Leave the room empty and keep fans and curtains as they usually are. People aren't shown while it runs." }));
+      kids.push(h("div", { class: `calib-bar${pct == null ? " indeterminate" : ""}`, role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": pct ?? undefined },
+        h("div", { class: "calib-fill", style: { width: `${pct ?? 30}%` } })));
+      if (c.legacy) kids.push(h("div", { class: "hint small", text: "This sensor's firmware doesn't report progress: the map updates when it sends its result." }));
+    } else if (st.state === "done") {
+      const res = c.result || {};
+      const line = edge
+        ? res.unchanged ? "Auto-detect finished; the boundary looks the same as before."
+          : res.total === 0 ? "The sensor didn't follow anyone while it ran, so nothing is excluded. Try again with one person walking where the sensor sees them."
+          : res.cells ? `Room boundaries found: ${res.cells} cells outside the room are excluded${res.addedCount ? ` (${res.addedCount} new, highlighted)` : ""}.`
+          : "Nothing inside the map is excluded: the walk reached beyond its edges."
+        : res.unchanged ? "Auto-detect finished; interference looks the same as before."
+          : res.cells ? `Interference found in ${res.cells} cell${res.cells === 1 ? "" : "s"}${res.addedCount ? ` (${res.addedCount} new, highlighted)` : ""}.`
+          : "No interference found.";
+      kids.push(h("div", { class: "calib-head" }, icon("mdi:check-circle-outline"), h("b", { text: line })));
+      kids.push(h("div", { class: "row" },
+        c.prevHex != null && !res.unchanged ? h("button", { class: "btn", dataset: { act: "calib-undo" }, title: "Put back the grid from before Auto-detect" }, icon("mdi:undo"), "Undo") : null,
+        edge && res.cells && !this._zoomed() ? h("button", { class: "btn", dataset: { act: "calib-zoom" } }, icon("mdi:magnify-plus-outline"), "Zoom to the room") : null,
+        h("span", { class: "spacer" }),
+        h("button", { class: "btn subtle", dataset: { act: "calib-dismiss" } }, "Done")));
+    } else {
+      kids.push(h("div", { class: "calib-head" }, icon("mdi:alert-circle-outline"), h("b", { text: `Auto-detect (${what}) didn't finish: ${st.reason || "the sensor sent no result"}.` })));
+      kids.push(h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn subtle", dataset: { act: "calib-dismiss" } }, "OK")));
+    }
+    el.className = `calib${c.finished ? (st.state === "done" ? " done" : " failed") : ""}`;
+    el.replaceChildren(...kids);
+  }
+
+  _toast(message) {
+    this.dispatchEvent(new CustomEvent("hass-notification", { detail: { message }, bubbles: true, composed: true }));
+  }
+
+  // ---------- model ----------
+
+  get _off() {
+    if (this._edit?.mount) return MOUNT_OFFSETS[this._edit.mount];
+    const o = this._mapConfig?.grid_col_offset;
+    return typeof o === "number" ? o : 1;
+  }
+
+  _objects() {
+    if (this._edit?.objects) return this._edit.objects;
+    return Array.isArray(this._mapConfig?.objects) ? this._mapConfig.objects : [];
+  }
+
+  // An object's box in user-grid cells for the mount in use.
+  _objBox(o) {
+    return { x: o.x / 2 - this._off, y: o.y / 2, w: o.w / 2, h: o.h / 2 };
+  }
+
+  // User cells an object covers (for the shortcuts): at least half the cell
+  // each way, or all of the object's own width or depth where it is thinner
+  // than half a cell (a door, a window).
+  _objCells(o) {
+    const b = this._objBox(o), cells = emptyCells();
+    const need = (size) => Math.min(0.5, size) - 1e-6;
+    for (let y = 0; y < GRID; y++)
+      for (let x = 0; x < GRID; x++) {
+        const ox = Math.min(x + 1, b.x + b.w) - Math.max(x, b.x), oy = Math.min(y + 1, b.y + b.h) - Math.max(y, b.y);
+        if (ox > 0 && oy > 0 && ox >= need(b.w) && oy >= need(b.h)) cells[y][x] = true;
+      }
+    return cells;
+  }
+
+  _layerCells(layer) {
+    if (this._edit) return this._edit.layers[layer];
+    return hexToCells(this._mapConfig?.[LAYERS[layer].key], this._off);
+  }
+
+  // withDrafts: also the editor's new zones, after the sensor's (the map and
+  // the zone picker; everything else uses only the sensor's zones).
+  _zoneModels(withDrafts) {
+    const r = this._resolve();
+    const src = this._mapConfig?.zones || [];
+    const drafts = withDrafts && this._edit ? this._edit.drafts : [];
+    return src.map((z, i) => {
+      const ents = r.zones[i] || {};
+      const ez = this._edit?.zones[i];
+      const zcells = ez ? ez.cells : hexToCells(z.grid, this._off);
+      // An unused spare zone: hidden everywhere until Add zone takes it.
+      const unused = !!z.slot && (ez ? !this._slotInUse(ez) : !countCells(zcells) && !z.label_overridden);
+      const presence = this._state(ents.presence);
+      const people = this._state(ents.people);
+      const posture = this._state(ents.posture);
+      const motion = this._state(ents.motion);
+      return {
+        index: z.index ?? i,
+        id: z.id,
+        label: (ez?.adding && (ez.label.trim() || "New zone")) || (ez && ez.label.trim()) || z.label || (z.name || "").replace(/ (Presence|Occupancy)$/i, "") || `Zone ${i + 1}`,
+        color: ZONE_COLORS[((ez ? ez.color : z.color) || 0) ? (ez ? ez.color : z.color) - 1 : i % ZONE_COLORS.length],
+        colorIndex: (ez ? ez.color : z.color) || 0,
+        slot: z.slot || 0,
+        unused,
+        cells: zcells,
+        sensitivity: this._edit ? this._edit.zones[i].sensitivity : z.sensitivity || 2,
+        occupied: presence?.state === "on",
+        motion: motion?.state === "on",
+        people: people && !isNaN(parseFloat(people.state)) ? parseFloat(people.state) : null,
+        posture: posture && !["none", "unknown", "unavailable"].includes(posture.state) ? posture.state : null,
+        entities: ents,
+      };
+    }).concat(drafts.map((d, j) => ({
+      index: null,
+      id: null,
+      draft: true,
+      label: d.label.trim() || "New zone",
+      color: ZONE_COLORS[(src.length + j) % ZONE_COLORS.length],
+      cells: d.cells,
+      sensitivity: d.sensitivity,
+      occupied: false,
+      motion: false,
+      people: null,
+      posture: null,
+      entities: {},
+    })));
+  }
+
+  _mode() {
+    return this._state(this._resolve().roles.mode)?.state || "";
+  }
+
+  // ---------- rendering ----------
+
+  _update(force) {
+    this._lastUpdate = Date.now();
+    if (!this._hass) return;
+    if (!this._built || force) this._build();
+    this._maybeRefetchMap();
+    if (this._view === "heat") this._maybeRefreshHeat();
+    this._renderStatic();
+    this._renderTargets();
+    this._renderPanels();
+    this._renderCalib();
+  }
+
+  // Fetch the map on first load, retry after an error, and refresh it when a
+  // room-setup button is pressed (Clear lands at once, Auto-detect after about
+  // a minute) and every 2 minutes, so changes made outside the card show up.
+  _maybeRefetchMap() {
+    if (this._fetching || this._edit) return;
+    const now = Date.now();
+    const since = now - (this._lastFetch || 0);
+    if (!this._mapConfig) {
+      const retry =
+        this._mapError === "fetch_failed" ? since > 30000 : this._mapError === "missing_get" ? this._hasService("get_map_config") || since > 60000 : true;
+      if (retry) this._fetchMap();
+      return;
+    }
+    const r = this._resolve();
+    // A Calibrate button pressed elsewhere (its state is the press time):
+    // follow that run too.
+    for (const [kind, role] of [["edge", "calibrate_edge"], ["interference", "calibrate_interference"]]) {
+      const st = this._state(r.roles[role])?.state;
+      const seen = this._calibSeen?.[kind];
+      this._calibSeen = { ...this._calibSeen, [kind]: st };
+      if (seen !== undefined && st !== seen && st && st !== "unknown" && st !== "unavailable" && !(this._calib && this._calib.kind === kind && !this._calib.finished))
+        this._startCalibration(kind, false);
+    }
+    const sig = ["calibrate_edge", "calibrate_interference", "clear_edge", "clear_interference"].map((k) => this._state(r.roles[k])?.state).join("|");
+    if (this._setupSig !== undefined && sig !== this._setupSig) {
+      clearTimeout(this._refetchSoon);
+      clearTimeout(this._refetchLate);
+      this._refetchSoon = setTimeout(() => this._fetchMap(), 3000);
+      this._refetchLate = setTimeout(() => this._fetchMap(), 75000);
+    }
+    this._setupSig = sig;
+    if (since > 120000) this._fetchMap();
+  }
+
+  _build() {
+    this._built = true;
+    const root = this.shadowRoot;
+    root.replaceChildren();
+    const els = {};
+    els.title = h("div", { class: "title" });
+    els.subtitle = h("div", { class: "subtitle" });
+    els.live = h("button", {
+      class: "icon-btn live",
+      "aria-label": "Live tracking",
+      onclick: () => {
+        const st = this._state(this._resolve().roles.report);
+        if (st) this._setTracking(st.state !== "on", false);
+      },
+    }, icon("mdi:crosshairs-gps"));
+    els.heat = h("button", {
+      class: "icon-btn heat",
+      "aria-label": "Heat map",
+      title: "Heat map: where people spent time",
+      onclick: () => this._setView(this._view === "heat" ? "live" : "heat"),
+    }, icon("mdi:blur"));
+    els.zoom = h("button", {
+      class: "icon-btn zoom",
+      "aria-label": "Zoom to the room",
+      hidden: true,
+      onclick: () => this._setZoom(!this._zoomed()),
+    }, icon("mdi:fit-to-page-outline"));
+    els.ghost = h("button", {
+      class: "icon-btn ghost",
+      "aria-label": "Clear ghost targets",
+      title: "Clear ghost targets (Delete False Targets). It clears everyone tracked, real people too; they come back once they move",
+      hidden: true,
+      onclick: () => {
+        const id = this._resolve().roles.delete_false_targets;
+        if (!id) return;
+        this._hass.callService("button", "press", { entity_id: id });
+        this._toast("Clearing ghost targets on the sensor");
+      },
+    }, icon("mdi:ghost-off-outline"));
+    els.edit = h("button", {
+      class: "icon-btn edit",
+      "aria-label": "Edit map",
+      title: "Edit map",
+      onclick: () => (this._edit ? this._requestCancel() : this._startEdit()),
+    }, icon("mdi:pencil-ruler"));
+    els.chips = h("div", { class: "chips" });
+    els.banner = h("div", { class: "banner", hidden: true });
+    els.heatBar = h("div", { class: "heat-bar", hidden: true });
+    els.heatTip = h("div", { class: "heat-tip", hidden: true, role: "status" });
+    els.svg = sv("svg", { class: "map", role: "img", "aria-label": "Radar map" });
+    els.labels = h("div", { class: "labels" });
+    els.overlay = h("div", { class: "overlay" }, els.labels, els.heatTip);
+    els.wrap = h("div", { class: "map-wrap" }, els.svg, els.overlay);
+    els.legend = h("div", { class: "legend" });
+    els.editor = h("div", { class: "editor", hidden: true });
+    // Above the map while editing: the guide, the tabs and the drawing tools,
+    // so the controls used while drawing are next to the map.
+    els.editbar = h("div", { class: "editor editbar", hidden: true });
+    // Auto-detect in progress, or its result, above the map.
+    els.calib = h("div", { class: "calib", hidden: true, role: "status" });
+    els.panel = h("div", { class: "panel" });
+
+    root.append(
+      h("style", { text: STYLES }),
+      h("ha-card", {},
+        h("div", { class: "header" }, h("div", { class: "titles" }, els.title, els.subtitle), h("div", { class: "actions" }, els.zoom, els.ghost, els.live, els.heat, els.edit)),
+        els.chips, els.banner, els.heatBar, els.editbar, els.calib, els.wrap, els.legend, els.editor, els.panel),
+    );
+    this._els = els;
+    this._bindTips(root);
+
+    // delegated clicks
+    const moreInfoFrom = (e) => {
+      const b = e.target.closest("[data-entity]");
+      if (b) this._moreInfo(b.dataset.entity);
+    };
+    els.chips.addEventListener("click", moreInfoFrom);
+    els.panel.addEventListener("click", moreInfoFrom);
+    els.legend.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-layer]");
+      if (!b) return;
+      this._layers[b.dataset.layer] = !this._layers[b.dataset.layer];
+      this._renderStatic(true);
+      this._renderTargets();
+    });
+    els.overlay.addEventListener("click", (e) => {
+      const t = e.target.closest(".target");
+      this._selectedTarget = t && this._selectedTarget !== t.dataset.id ? t.dataset.id : null;
+      this._renderTargets();
+    });
+    els.editor.addEventListener("click", (ev) => this._onEditorClick(ev));
+    els.editor.addEventListener("change", (ev) => {
+      const sel = ev.target.closest("select[data-ztype]");
+      const e = this._edit;
+      const ez = sel && e && this._editZone();
+      if (!ez || (ez.type || "") === sel.value) return;
+      this._record();
+      ez.type = sel.value;
+      const t = ZONE_TYPES[ez.type];
+      if (t) ez.sensitivity = t.sens;
+      e.rev++;
+      this._renderStatic();
+      this._renderEditor();
+    });
+    els.editbar.addEventListener("click", (ev) => this._onEditorClick(ev));
+    els.calib.addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-act]");
+      if (!b) return;
+      if (b.dataset.act === "calib-undo") this._calibUndo();
+      else if (b.dataset.act === "calib-zoom") this._setZoom(true);
+      if (b.dataset.act !== "calib-undo") this._calib = null;
+      this._renderStatic(true);
+      this._renderCalib();
+    });
+    // The selected object's toolbar on the map.
+    els.overlay.addEventListener("click", (ev) => {
+      if (ev.target.closest(".obj-tools")) this._onEditorClick(ev);
+    });
+    els.banner.addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-act]");
+      if (!b) return;
+      if (b.dataset.act === "dismiss-guide") {
+        this._hideGuide(this._resolve().deviceId);
+        this._panelSig = null;
+        this._renderPanels();
+      } else if (b.dataset.act === "start-guide") {
+        this._startEdit();
+        if (this._edit) this._guideTo(0);
+      }
+    });
+    // One file picker for Import, kept across editor rebuilds.
+    els.importFile = h("input", { type: "file", accept: "application/json,.json", hidden: true });
+    root.append(els.importFile);
+    els.importFile.addEventListener("change", () => {
+      const f = els.importFile.files?.[0];
+      els.importFile.value = "";
+      if (f) f.text().then((t) => this._importMap(t), (err) => this._toast(`Couldn't read the file: ${err?.message || err}`));
+    });
+    els.heatBar.addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-filter]");
+      if (!b) return;
+      this._heat.filter = b.dataset.filter;  // posture: filtered in the card, no refetch
+      this._heat.hover = null;
+      this._renderHeat();
+    });
+    els.heatBar.addEventListener("change", (ev) => {
+      const sel = ev.target.closest("select[data-heat]");
+      if (!sel) return;
+      this._heat[sel.dataset.heat] = sel.value;
+      this._heat.hover = null;
+      this._fetchHeat(true);
+      this._renderHeat();
+    });
+    els.panel.addEventListener("change", (ev) => {
+      const sel = ev.target.closest("select[data-heat]");
+      if (!sel) return;
+      this._heat[sel.dataset.heat] = sel.value;
+      this._fetchHeat(true);
+    });
+    this._bindPainting();
+    this._bindHeatHover();
+    this._staticSig = null;
+    this._panelSig = null;
+    this._targetEls.clear();
+  }
+
+  _viewBox() {
+    let minX = 0, maxX = GRID - 1, minY = 0, maxY = GRID - 1;
+    if (this._zoomed() && !this._edit) {
+      const edge = this._layerCells("edge");
+      let found = false;
+      minX = GRID; maxX = -1; minY = GRID; maxY = -1;
+      for (let y = 0; y < GRID; y++)
+        for (let x = 0; x < GRID; x++)
+          if (!edge[y][x]) {
+            found = true;
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+            minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+          }
+      if (!found) { minX = 0; maxX = GRID - 1; minY = 0; maxY = GRID - 1; }
+    }
+    const padL = 0.75, padT = 0.95, padR = 0.25, padB = 0.25;
+    const top = Math.min(minY, 0);
+    return { x: minX - padL, y: top - padT, w: maxX - minX + 1 + padL + padR, h: maxY - top + 1 + padT + padB };
+  }
+
+  // The "New sensor? Set it up" offer, once hidden, stays hidden for that
+  // sensor: kept in the Home Assistant user's frontend data (every browser
+  // they use) and in this browser's storage (no wait on the next load).
+  _guideHidden(id) {
+    if (!id) return false;
+    if (this._guideHiddenIds?.has(id)) return true;
+    try {
+      if (localStorage.getItem(`aqara-fp2-card:guide-hidden:${id}`) === "1") return true;
+    } catch (_) {
+      // no storage: the user data below
+    }
+    if (this._userData === undefined && this._hass?.callWS) {
+      this._userData = null;
+      this._hass.callWS({ type: "frontend/get_user_data", key: "aqara_fp2_card" })
+        .then((r) => (this._userData = r?.value || {}))
+        .catch(() => (this._userData = {}))
+        .finally(() => {
+          this._panelSig = null;
+          this._renderPanels();
+        });
+    }
+    // Not offered until the user data has answered, so it doesn't flash.
+    if (this._userData === null) return true;
+    return !!this._userData?.guide_hidden?.includes(id);
+  }
+
+  _hideGuide(id) {
+    if (!id) return;
+    this._guideHiddenIds = new Set([...(this._guideHiddenIds || []), id]);
+    try {
+      localStorage.setItem(`aqara-fp2-card:guide-hidden:${id}`, "1");
+    } catch (_) {
+      // not kept in this browser; the user data still has it
+    }
+    if (!this._hass?.callWS) return;
+    const value = { ...(this._userData || {}) };
+    value.guide_hidden = [...new Set([...(value.guide_hidden || []), id])];
+    this._userData = value;
+    this._hass.callWS({ type: "frontend/set_user_data", key: "aqara_fp2_card", value }).catch((err) =>
+      console.warn("[FP2 card] couldn't save the hidden setup offer", err));
+  }
+
+  // Zoomed to the room: the viewer's choice for this sensor (kept in the
+  // browser), else the card's display_mode.
+  _zoomed() {
+    if (this._zoom === undefined) {
+      let saved = null;
+      try {
+        const id = this._resolve().deviceId;
+        saved = id ? localStorage.getItem(`aqara-fp2-card:zoom:${id}`) : null;
+      } catch (_) {
+        // no storage: the card's setting
+      }
+      this._zoom = saved === null ? this._config.display_mode === "zoomed" : saved === "1";
+    }
+    return this._zoom;
+  }
+
+  _setZoom(on) {
+    this._zoom = on;
+    try {
+      const id = this._resolve().deviceId;
+      if (id) localStorage.setItem(`aqara-fp2-card:zoom:${id}`, on ? "1" : "0");
+    } catch (_) {
+      // not kept: fine for this page
+    }
+    this._renderStatic(true);
+    this._renderTargets();
+    this._panelSig = null;
+    this._renderPanels();
+  }
+
+  _renderStatic(force) {
+    if (!this._els) return;
+    const zones = this._zoneModels(true);
+    const editing = !!this._edit;
+    const heat = this._view === "heat" && !editing;
+    const sig = JSON.stringify([
+      this._mapConfig, this._layers, this._config.display_mode, this._zoom, this._config.show_grid, this._config.show_zone_labels,
+      editing && [this._edit.rev, this._edit.layer, this._edit.zone, this._edit.objSel],
+      zones.map((z) => [z.occupied, z.people, z.label]),
+      heat && [this._heat.key, this._heat.version, this._heat.filter, this._dark(), this._heat.loading, this._heat.zone],
+    ]);
+    if (!force && sig === this._staticSig) return;
+    this._staticSig = sig;
+
+    const vb = this._viewBox();
+    this._vb = vb;
+    const svg = this._els.svg;
+    svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+    // The wrapper takes the map's aspect ratio and is capped in width, not
+    // the SVG in height. Otherwise a wide card letterboxes the SVG and the
+    // HTML overlay (zone tags, people), placed by percentage of the wrapper,
+    // drifts off the map.
+    this._els.wrap.style.setProperty("--fp2-ar", `${vb.w} / ${vb.h}`);
+    this._els.wrap.style.setProperty("--fp2-maxw", `${(70 * vb.w / vb.h).toFixed(2)}vh`);
+    const sx = 8 - this._off; // radar x = 0 sits on user column 8 - offset, row 0
+    const active = editing ? this._edit.layer : null;
+    const dim = (layer) => (editing && active !== "sensor" && active !== layer ? " dimmed" : "");
+    const parts = [];
+
+    parts.push(
+      sv("defs", {},
+        sv("clipPath", { id: "grid-clip" }, sv("rect", { x: 0, y: 0, width: GRID, height: GRID })),
+        sv("pattern", { id: "hatch", width: 0.25, height: 0.25, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+          sv("rect", { width: 0.25, height: 0.25, class: "hatch-bg" }),
+          sv("line", { x1: 0, y1: 0, x2: 0, y2: 0.25, class: "hatch-line" }))),
+      sv("rect", { class: "floor", x: 0, y: 0, width: GRID, height: GRID, rx: 0.15 }),
+    );
+
+    // field of view and 1 m distance rings (the radar looks down the grid)
+    const a = (60 * Math.PI) / 180, r = 30;
+    const fan = `M${sx} 0L${sx - r * Math.sin(a)} ${r * Math.cos(a)}A${r} ${r} 0 0 0 ${sx + r * Math.sin(a)} ${r * Math.cos(a)}Z`;
+    const view = sv("g", { "clip-path": "url(#grid-clip)" }, sv("path", { class: "fov", d: fan }));
+    for (let m = 1; m <= 10; m++) view.append(sv("circle", { class: "ring", cx: sx, cy: 0, r: m * 2 }));
+    parts.push(view);
+
+    if (this._config.show_grid !== false) {
+      let d = "";
+      for (let i = 1; i < GRID; i++) d += `M${i} 0V${GRID}M0 ${i}H${GRID}`;
+      parts.push(sv("path", { class: "gridline", d }));
+    }
+    // Distances along the left edge of what is shown (the room, when zoomed).
+    for (let m = 1; m <= GRID / 2; m++) parts.push(sv("text", { class: "tick", x: vb.x + 0.63, y: m * 2 + 0.14, "text-anchor": "end", text: `${m}m` }));
+    // In heat view the heat cells go under the room overlays, which are
+    // drawn as outlines so the colours stay readable.
+    if (heat) parts.push(this._heatLayer());
+
+    if (this._layers.edge || active === "edge") {
+      const edge = this._layerCells("edge");
+      parts.push(sv("path", { class: `edge${dim("edge")}`, d: cellsPath(edge) }));
+      if (countCells(edge)) parts.push(sv("path", { class: `walls${dim("edge")}`, d: wallsPath(edge) }));
+    }
+    if (this._layers.interference || active === "interference") {
+      const c = this._layerCells("interference");
+      if (heat) parts.push(sv("path", { class: "interference-line", d: outlinePath(c) }));
+      else parts.push(sv("path", { class: `interference${dim("interference")}`, d: cellsPath(c) }));
+      parts.push(sv("path", { class: `interference-x${dim("interference")}`, d: crossPath(c) }));
+    }
+    if (this._layers.exit || active === "exit") {
+      let c = this._layerCells("exit");
+      // With no entrances drawn, show the ones the radar learned by itself.
+      const learned = !editing && !countCells(c) && this._mapConfig?.learned_exit_grid;
+      if (learned) c = hexToCells(this._mapConfig.learned_exit_grid, this._off);
+      const extra = learned ? " learned" : dim("exit");
+      if (!heat) parts.push(sv("path", { class: `exit${extra}`, d: cellsPath(c) }));
+      parts.push(sv("path", { class: `exit-line${extra}`, d: outlinePath(c) }));
+    }
+    const objects = this._objects();
+    const objTags = [];
+    if ((this._layers.objects || active === "objects") && objects.length) {
+      const g = sv("g", { class: `objects${dim("objects")}${heat ? " heat-outline" : ""}` });
+      objects.forEach((o, i) => {
+        const b = this._objBox(o);
+        const sel = editing && active === "objects" && this._edit.objSel === i;
+        // Drawn unrotated (quarter turns swap width and height), then turned
+        // into place about the box's centre.
+        const rot = (o.rot || 0) % 4, lw = rot % 2 ? b.h : b.w, lh = rot % 2 ? b.w : b.h;
+        const [, typeName, typeIcon] = objectType(o.type);
+        // Hover or press and hold on the live map; the editor's drawing layer
+        // covers the objects, so there every object shows its name instead.
+        g.append(sv("g", { class: `obj o-${o.type}${sel ? " selected" : ""}`, "data-tip": o.label ? `${o.label} (${typeName.toLowerCase()})` : typeName,
+          transform: `translate(${b.x + b.w / 2} ${b.y + b.h / 2}) rotate(${rot * 90}) translate(${-lw / 2} ${-lh / 2})` },
+          ...objectDrawing(o.type, lw, lh)));
+        if (sel) g.append(sv("rect", { class: "obj-sel", x: b.x - 0.04, y: b.y - 0.04, width: b.w + 0.08, height: b.h + 0.08, rx: 0.08 }),
+          sv("rect", { class: "obj-handle", x: b.x + b.w - 0.22, y: b.y + b.h - 0.22, width: 0.32, height: 0.32, rx: 0.06 }));
+        // Icon and name in the top-left corner, clipped to the object's width,
+        // so they stay clear of the zone tags (at the zones' centres).
+        const [px, py] = this._toPct(b.x + 0.06, b.y + 0.05);
+        const wPct = (Math.max(b.w - 0.12, 0.4) / this._vb.w) * 100;
+        // In the Objects tab an object without a name shows its type.
+        const typed = !o.label && editing && active === "objects";
+        if (o.label || typed)
+          objTags.push(h("div", { class: `obj-tag${dim("objects")}${sel ? " selected" : ""}${typed ? " typed" : ""}`, style: { left: `${px}%`, top: `${py}%`, "max-width": `${wPct}%` } },
+            typed ? icon(typeIcon) : null, h("span", { text: o.label || typeName })));
+        if (sel) {
+          // Above the object, or below it when it is at the top of the map.
+          const above = b.y > 1.2;
+          const [tx, ty] = this._toPct(b.x + b.w / 2, above ? b.y : b.y + b.h);
+          const sc = OBJECT_SHORTCUTS[o.type];
+          objTags.push(h("div", { class: `obj-tools${above ? " above" : " below"}`, style: { left: `${Math.min(88, Math.max(12, tx))}%`, top: `${ty}%` } },
+            h("button", { class: "icon-btn", dataset: { act: "obj-rotate" }, title: "Rotate a quarter turn (R)", "aria-label": "Rotate" }, icon("mdi:rotate-right")),
+            sc ? h("button", { class: "icon-btn", dataset: { act: sc[0] }, title: sc[2], "aria-label": sc[2] }, icon(sc[1])) : null,
+            h("button", { class: "icon-btn", dataset: { act: "obj-delete" }, title: "Delete (Delete key)", "aria-label": "Delete" }, icon("mdi:delete-outline"))));
+        }
+      });
+      parts.push(g);
+    }
+    if (this._layers.zones || active === "zones") {
+      zones.forEach((z, i) => {
+        if (z.unused) return;
+        const sel = editing && active === "zones" && this._edit.zone === i;
+        const cls = heat ? "zone heat-outline" : `zone${z.occupied ? " occupied" : ""}${z.draft ? " draft" : ""}${editing && active !== "sensor" && !sel ? " dimmed" : ""}${sel ? " selected" : ""}`;
+        parts.push(sv("g", { class: cls, style: { "--zc": z.color } },
+          sv("path", { class: "zone-fill", d: cellsPath(z.cells) }),
+          sv("path", { class: "zone-line", d: outlinePath(z.cells) })));
+      });
+    }
+    const showLabels = (this._layers.zones || active === "zones") && this._config.show_zone_labels !== false;
+
+    this._trailGroup = heat ? null : sv("g", { class: "trails" });
+    if (this._trailGroup) parts.push(this._trailGroup);
+    parts.push(sv("g", { class: "sensor", transform: `translate(${sx} -0.42)` },
+      sv("rect", { x: -0.7, y: -0.34, width: 1.4, height: 0.68, rx: 0.34 }),
+      sv("text", { y: 0.14, "text-anchor": "middle", text: "FP2" })));
+    const cr = this._calib?.result;
+    if (cr?.added && !heat) parts.push(sv("path", { class: "calib-new", d: cellsPath(cr.added) }));
+    if (editing) parts.push(sv("rect", { class: "hit", x: 0, y: 0, width: GRID, height: GRID }));
+    if (editing && active !== "objects" && active !== "sensor" && this._edit.cursor) {
+      const [cx, cy] = this._edit.cursor;
+      if (this._edit.kbdStart) {
+        const [sx0, sy0] = this._edit.kbdStart;
+        parts.push(sv("rect", { class: "kbd-box", x: Math.min(sx0, cx), y: Math.min(sy0, cy), width: Math.abs(cx - sx0) + 1, height: Math.abs(cy - sy0) + 1 }));
+      }
+      parts.push(sv("rect", { class: "kbd-cursor", x: cx + 0.04, y: cy + 0.04, width: 0.92, height: 0.92, rx: 0.08 }));
+    }
+    if (editing) {
+      svg.setAttribute("tabindex", "0");
+      svg.setAttribute("aria-description", "Arrow keys move the cursor; Space paints an empty cell or erases a painted one; on Objects, arrows move the selected object and Shift+arrows resize it");
+    } else {
+      svg.removeAttribute("tabindex");
+      svg.removeAttribute("aria-description");
+    }
+    this._heatHoverEl = heat ? sv("rect", { class: "heat-hover", width: 0.5, height: 0.5, rx: 0.06, visibility: "hidden" }) : null;
+    if (this._heatHoverEl) parts.push(this._heatHoverEl);
+    svg.replaceChildren(...parts);
+    svg.setAttribute("aria-label", heat ? `Heat map of where people spent time, last ${this._heatRangeLabel()}` : "Radar map");
+    this._els.wrap.classList.toggle("editing", editing);
+    // Zoomed, the map is cropped: nothing drawn outside the room shows.
+    this._els.wrap.classList.toggle("zoomed", this._zoomed() && !editing && countCells(this._layerCells("edge")) > 0);
+    this._els.wrap.dataset.drawTool = editing ? this._edit.tool : "";
+    this._els.wrap.classList.toggle("heat", heat);
+    this._els.wrap.classList.toggle("loading", heat && this._heat.loading);
+    this._els.labels.replaceChildren(...objTags, ...(showLabels ? zones.map((z) => this._zoneLabel(z, editing && active !== "sensor" && !z.occupied && !z.people && !(active === "zones" && this._edit.zone === zones.indexOf(z)))).filter(Boolean) : []));
+
+    const layerKeys = (heat ? ["zones", "edge", "interference", "exit", "objects", "targets"] : Object.keys(LAYERS))
+      .filter((k) => k !== "objects" || objects.length || active === "objects");
+    this._els.legend.classList.toggle("heat", heat);
+    this._els.legend.replaceChildren(
+      ...(heat ? [this._heatScale()] : []),
+      ...layerKeys.map((k) => {
+        const v = LAYERS[k];
+        return h("button", { class: `legend-item l-${k}${this._layers[k] ? "" : " off"}`, dataset: { layer: k }, "aria-pressed": String(!!this._layers[k]), title: `Show or hide ${v.label.toLowerCase()}` },
+          h("span", { class: "swatch" }), v.label);
+      }),
+    );
+    this._renderTrails();
+  }
+
+  // Zone name tag, as HTML over the map so it stays readable at any size.
+  _zoneLabel(z, dimmed) {
+    let n = 0, sx = 0, sy = 0, top = GRID;
+    for (let y = 0; y < GRID; y++)
+      for (let x = 0; x < GRID; x++)
+        if (z.cells[y][x]) {
+          n++; sx += x + 0.5; sy += y + 0.5;
+          top = Math.min(top, y);
+        }
+    if (!n) return null;
+    let cx = sx / n, cy = sy / n;
+    if (!z.cells[Math.floor(cy)]?.[Math.floor(cx)]) {
+      // centroid outside an L-shaped zone: use its first cell
+      cy = top + 0.5;
+      cx = z.cells[top].indexOf(true) + 0.5;
+    }
+    const [px, py] = this._toPct(cx, cy);
+    return h("div", { class: `zone-tag${z.occupied ? " occupied" : ""}${dimmed ? " dimmed" : ""}`, style: { "--zc": z.color, left: `${px}%`, top: `${py}%` } },
+      z.label, z.people ? h("span", { class: "count", text: String(z.people) }) : null);
+  }
+
+  _toPct(gx, gy) {
+    const vb = this._vb;
+    return [((gx - vb.x) / vb.w) * 100, ((gy - vb.y) / vb.h) * 100];
+  }
+
+  _renderTargets() {
+    if (!this._els || !this._vb) return;
+    const r = this._resolve();
+    const show = this._layers.targets;
+    const targets = show ? decodeTargets(this._state(r.roles.targets)?.state) : [];
+    const off = this._off;
+    const now = Date.now();
+    const zoneLabel = (id) => {
+      const z = (this._mapConfig?.zones || []).find((zz) => zz.id === id);
+      return z ? z.label || z.name : null;
+    };
+    const seen = new Set();
+
+    for (const t of targets) {
+      const key = String(t.id);
+      seen.add(key);
+      const gx = (400 - t.x) / 50 - off;
+      const gy = t.y / 50;
+      const trail = this._trails.get(key) || [];
+      const last = trail[trail.length - 1];
+      if (!last || Math.hypot(last.x - gx, last.y - gy) > 0.05) trail.push({ x: gx, y: gy, t: now });
+      while (trail.length > TRAIL_POINTS || (trail.length && now - trail[0].t > TRAIL_MS)) trail.shift();
+      this._trails.set(key, trail);
+
+      let el = this._targetEls.get(key);
+      if (!el) {
+        el = h("div", { class: "target entering", dataset: { id: key }, tabindex: 0, role: "button" },
+          h("div", { class: "ping" }), h("div", { class: "dot" }, icon("mdi:account")), h("div", { class: "tip" }));
+        this._els.overlay.append(el);
+        this._targetEls.set(key, el);
+        requestAnimationFrame(() => el.classList.remove("entering"));
+      }
+      const [px, py] = this._toPct(gx, gy);
+      el.style.left = `${px}%`;
+      el.style.top = `${py}%`;
+      el.style.setProperty("--tc", TARGET_COLORS[t.id % TARGET_COLORS.length]);
+      // Byte 12 is only a real posture while the sensor has posture reports on.
+      const p = this._mapConfig?.posture_reports ? POSTURES[t.posture] : null;
+      const iconEl = el.querySelector("ha-icon");
+      const iconName = p ? p.icon : "mdi:account";
+      if (iconEl.getAttribute("icon") !== iconName) iconEl.setAttribute("icon", iconName);
+
+      const dist = Math.hypot(t.x, t.y) / 100;
+      const speed = Math.abs(t.speed) / 100;
+      const zl = t.zone ? zoneLabel(t.zone) : null;
+      const lines = [h("b", { text: `Person ${t.id}` }), h("span", { text: `${dist.toFixed(1)} m from the sensor${p ? `, ${p.label}` : ""}` })];
+      if (zl) lines.push(h("span", { text: `In ${zl}` }));
+      if (speed > 0.05) lines.push(h("span", { text: `Moving ${speed.toFixed(1)} m/s` }));
+      el.querySelector(".tip").replaceChildren(...lines);
+      el.setAttribute("aria-label", `Person ${t.id}, ${dist.toFixed(1)} metres from the sensor`);
+      el.classList.toggle("selected", this._selectedTarget === key);
+      el.classList.toggle("moving", speed > 0.05);
+    }
+
+    for (const [key, el] of this._targetEls) {
+      if (!seen.has(key)) {
+        el.remove();
+        this._targetEls.delete(key);
+      }
+    }
+    for (const [key, trail] of this._trails) {
+      if (seen.has(key)) continue;
+      while (trail.length && now - trail[0].t > TRAIL_MS) trail.shift();
+      if (!trail.length) this._trails.delete(key);
+    }
+    this._renderTrails();
+  }
+
+  _renderTrails() {
+    const g = this._trailGroup;
+    if (!g) return;
+    const lines = [];
+    if (this._layers.targets && this._layers.trails) {
+      for (const [key, tr] of this._trails) {
+        if (tr.length < 2) continue;
+        lines.push(sv("polyline", {
+          style: { "--tc": TARGET_COLORS[Number(key) % TARGET_COLORS.length] },
+          points: tr.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(" "),
+        }));
+      }
+    }
+    g.replaceChildren(...lines);
+  }
+
+  _chip(stateObj, iconName, text, kind) {
+    return h("button", { class: `chip${kind ? ` ${kind}` : ""}`, dataset: { entity: stateObj.entity_id } }, icon(iconName), text);
+  }
+
+  _renderPanels() {
+    if (!this._els) return;
+    const r = this._resolve();
+    const st = (role) => this._state(r.roles[role]);
+    const mode = this._mode();
+    const radar = st("radar_state")?.state;
+    const report = st("report");
+    const zones = this._zoneModels();
+    const sig = JSON.stringify([
+      this._config.title, r.device?.name, r.device?.name_by_user, mode, radar, this._mapError, !!this._mapConfig, !!this._edit,
+      ...["report", "presence", "people", "motion", "fall", "light", "mode", "heart_rate", "respiration", "sleep_state", "sleep_presence"].map((k) => st(k)?.state),
+      st("radar_update") && [st("radar_update").state, st("radar_update").attributes.installed_version, st("radar_update").attributes.latest_version, st("radar_update").attributes.in_progress, st("radar_update").attributes.update_percentage],
+      zones.map((z) => [z.label, z.occupied, z.people, z.posture, z.motion]),
+      this._view, this._view === "heat" && [this._heat.key, this._heat.version, this._heat.filter, this._heat.loading, this._heat.error],
+    ]);
+    if (sig === this._panelSig) return;
+    this._panelSig = sig;
+    this._renderHeatBar();
+
+    this._els.title.textContent = this._config.title || r.device?.name_by_user || r.device?.name || "Aqara FP2";
+    // Ready / Presence / Sleep are normal; anything else (Booting, Init sent,
+    // Re-init, No response, Lost) is worth showing.
+    const radarIssue = radar && !["Ready", "Presence", "Sleep", "unknown"].includes(radar) ? `Radar: ${radar}` : "";
+    this._els.subtitle.textContent = radarIssue;
+    this._els.subtitle.hidden = !radarIssue;
+
+    const live = report?.state === "on";
+    this._els.live.classList.toggle("on", live);
+    this._els.live.hidden = !report;
+    setTip(this._els.live, live ? "Live tracking is on. Tap to stop." : "Live tracking is off. Tap to start.");
+    this._els.live.setAttribute("aria-pressed", String(live));
+    this._els.edit.classList.toggle("on", !!this._edit);
+    this._els.edit.hidden = !this._mapConfig;
+    this._els.ghost.hidden = !this._state(r.roles.delete_false_targets) || !!this._edit || this._view === "heat";
+    // Zoom: once there is a boundary (Excluded cells) to zoom to.
+    const hasRoom = !!this._mapConfig && countCells(hexToCells(this._mapConfig.edge_grid, this._off)) > 0;
+    this._els.zoom.hidden = !hasRoom || !!this._edit;
+    this._els.zoom.classList.toggle("on", hasRoom && this._zoomed());
+    this._els.zoom.setAttribute("aria-pressed", String(hasRoom && this._zoomed()));
+    setTip(this._els.zoom, this._zoomed() ? "Showing the room only. Tap for the whole grid." : "Zoom to the room (the area that isn't excluded)");
+    const heatView = this._view === "heat" && !this._edit;
+    this._els.heat.hidden = !this._mapConfig || !!this._edit || !(this._mapConfig.heatmap || this._state(r.roles.heatmap));
+    this._els.heat.classList.toggle("on", heatView);
+    this._els.heat.setAttribute("aria-pressed", String(heatView));
+
+    // status chips
+    const chips = [];
+    const presence = st("presence");
+    if (presence) {
+      const on = presence.state === "on";
+      chips.push(this._chip(presence, on ? "mdi:home-account" : "mdi:home-outline", on ? "Occupied" : "Clear", on ? "good" : ""));
+    }
+    const people = st("people");
+    if (people && !isNaN(parseFloat(people.state))) {
+      const n = parseFloat(people.state);
+      chips.push(this._chip(people, "mdi:account-group", `${n} ${n === 1 ? "person" : "people"}`));
+    }
+    const motion = st("motion");
+    if (motion?.state === "on") chips.push(this._chip(motion, "mdi:motion-sensor", "Motion", "accent"));
+    const fall = st("fall");
+    if (fall?.state === "on") chips.push(this._chip(fall, "mdi:alert", "Fall detected", "bad"));
+    const light = st("light");
+    if (light && !isNaN(parseFloat(light.state))) chips.push(this._chip(light, "mdi:brightness-5", `${Math.round(parseFloat(light.state))} lx`));
+    const modeEnt = st("mode");
+    if (modeEnt) chips.push(this._chip(modeEnt, "mdi:radar", modeEnt.state));
+    // The radar firmware is older than the newest image the sensor knows of
+    // (its Radar Firmware update entity). Tapping opens HA's update dialog.
+    const upd = st("radar_update");
+    if (upd?.state === "on" || upd?.attributes?.in_progress) {
+      const a = upd.attributes;
+      const pct = typeof a.update_percentage === "number" ? ` ${Math.round(a.update_percentage)}%` : "";
+      const text = a.in_progress ? `Updating radar${pct}` : `Radar ${a.installed_version ?? "?"} → ${a.latest_version ?? "?"}`;
+      const chip = this._chip(upd, a.in_progress ? "mdi:progress-download" : "mdi:update", text, "warn");
+      setTip(chip, a.in_progress ? "The radar firmware is being updated" : "A newer radar firmware is available. Tap for details.");
+      chips.push(chip);
+    }
+    this._els.chips.replaceChildren(...chips);
+
+    // banner
+    const banner = [];
+    if (this._mapError === "missing_get")
+      banner.push(h("div", {}, "The sensor has no ", h("code", { text: "get_map_config" }), " action, so zones and boundaries can't be shown. Add it to the device YAML (see docs/dashboard.md in the esphome_fp2_ng repo)."));
+    if (heatView) {
+      if (!this._state(r.roles.heatmap))
+        banner.push(h("div", {}, "No occupancy heat map entity found. Add ", h("code", { text: "occupancy_heatmap" }), " to the device YAML (see docs/dashboard.md in the esphome_fp2_ng repo)."));
+      else if (this._heat.error) banner.push(h("div", { text: `Couldn't load the history: ${this._heat.error}` }));
+    } else if (report && !live && !this._config.auto_tracking) banner.push(h("div", {}, "Live tracking is off. Tap ", icon("mdi:crosshairs-gps"), " to see people on the map."));
+    // A sensor with nothing set up yet: offer the guided setup.
+    if (!this._edit && !this._view.startsWith("heat") && this._mapConfig && this._hasService("set_map_config") && !this._guideHidden(this._resolve().deviceId) &&
+      !countCells(hexToCells(this._mapConfig.edge_grid, this._off)) && !(this._mapConfig.objects || []).length && !zones.some((z) => !z.unused && countCells(z.cells)))
+      banner.push(h("div", { class: "guide-offer" }, "New sensor? ",
+        h("button", { class: "btn small", dataset: { act: "start-guide" } }, icon("mdi:map-marker-path"), "Set it up"),
+        h("button", { class: "btn subtle small", dataset: { act: "dismiss-guide" }, title: "Don't offer it again for this sensor. Guided setup stays in the editor." }, "Hide")));
+    this._els.banner.hidden = !banner.length;
+    this._els.banner.replaceChildren(...banner);
+
+    if (this._edit) {
+      this._els.panel.replaceChildren();
+      this._refreshEditorLive(zones);
+      return;
+    }
+
+    // mode-aware panel
+    const panel = [];
+    if (heatView) {
+      panel.push(this._heatPanel(zones));
+    } else if (/sleep/i.test(mode)) {
+      const stat = (s, iconName, label, unit) => {
+        if (!s) return null;
+        const n = parseFloat(s.state);
+        const value = isNaN(n) ? s.state : String(Math.round(n));
+        return h("button", { class: "stat", dataset: { entity: s.entity_id } },
+          icon(iconName), h("span", { class: "v" }, value, unit ? h("small", { text: unit }) : null), h("span", { class: "l", text: label }));
+      };
+      const sp = st("sleep_presence");
+      panel.push(h("div", { class: "stats" },
+        sp ? h("button", { class: "stat", dataset: { entity: sp.entity_id } }, icon("mdi:bed"), h("span", { class: "v", text: sp.state === "on" ? "Yes" : "No" }), h("span", { class: "l", text: "In bed" })) : null,
+        stat(st("sleep_state"), "mdi:sleep", "Sleep"),
+        stat(st("heart_rate"), "mdi:heart-pulse", "Heart rate", "bpm"),
+        stat(st("respiration"), "mdi:lungs", "Breathing", "/min")));
+    } else if (this._config.show_zone_list !== false && zones.some((z) => !z.unused)) {
+      panel.push(h("div", { class: "zones" }, ...zones.filter((z) => !z.unused).map((z) => {
+        const ent = z.entities.presence || z.entities.people;
+        const detail = [];
+        if (z.people) detail.push(`${z.people} ${z.people === 1 ? "person" : "people"}`);
+        if (z.posture) detail.push(z.posture);
+        if (z.motion) detail.push("moving");
+        return h("button", { class: `zone-row${z.occupied ? " occupied" : ""}`, style: { "--zc": z.color }, dataset: ent ? { entity: ent } : undefined },
+          h("span", { class: "zone-dot" }),
+          h("span", { class: "zone-name", text: z.label }),
+          h("span", { class: "zone-detail", text: detail.join(" · ") }),
+          h("span", { class: "zone-state", text: z.occupied ? "Occupied" : "Clear" }));
+      })));
+    }
+    this._els.panel.replaceChildren(...panel);
+  }
+
+  // ---------- heat map ----------
+
+  _dark() {
+    return !!this._hass?.themes?.darkMode;
+  }
+
+  _heatRangeLabel() {
+    return (HEAT_RANGES.find(([k]) => k === this._heat.range) || HEAT_RANGES[1])[1].toLowerCase();
+  }
+
+  _setView(view) {
+    if (view === this._view) return;
+    this._view = view;
+    this._heat.hover = null;
+    this._heat.source = null; // look for the archive again
+    if (view === "heat") this._fetchHeat();
+    this._renderHeat();
+  }
+
+  // Re-render everything the heat view touches.
+  _renderHeat() {
+    if (!this._els) return;
+    this._renderHeatBar();
+    this._renderStatic(true);
+    this._renderTargets();
+    this._renderHeatTip();
+    this._panelSig = null;
+    this._renderPanels();
+  }
+
+  _renderHeatBar() {
+    const bar = this._els.heatBar;
+    const show = this._view === "heat" && !this._edit;
+    bar.hidden = !show;
+    if (!show) return;
+    const select = (key, label, options) => {
+      const el = h("select", { class: "sel", dataset: { heat: key }, "aria-label": label },
+        ...options.map(([k, text]) => h("option", { value: k, text })));
+      el.value = this._heat[key];
+      return el;
+    };
+    bar.replaceChildren(
+      select("range", "Time range", HEAT_RANGES),
+      select("tod", "Time of day", HEAT_TOD),
+      select("days", "Days", HEAT_DAYS),
+      h("div", { class: "segs small", role: "group", "aria-label": "Posture" },
+        ...HEAT_FILTERS.map(([k, label]) =>
+          h("button", { class: `seg${this._heat.filter === k ? " active" : ""}`, dataset: { filter: k }, "aria-pressed": String(this._heat.filter === k) }, label))),
+    );
+  }
+
+  // New summaries arrive about once a minute while someone is in the room.
+  _maybeRefreshHeat() {
+    const ent = this._state(this._resolve().roles.heatmap);
+    if (!ent || this._heat.loading) return;
+    if (!this._heat.data) return this._fetchHeat();
+    if (ent.last_updated !== this._heat.lastSeen && Date.now() - this._heat.fetchedAt > 60000) this._fetchHeat(true);
+  }
+
+  // Heat cells of the zone the "when" chart shows, or null for the whole room.
+  _heatZoneCells(zones) {
+    const zi = this._heat.zone === "room" ? -1 : Number(this._heat.zone);
+    if (!(zi >= 0) || !zones[zi]) return null;
+    const out = [];
+    for (let i = 0; i < HEAT_CELLS; i++) if (this._zoneOfHeatCell(i, zones) === zi) out.push(i);
+    return out;
+  }
+
+  // Asks the Aqara FP2 integration's archive (any range, filtered on the
+  // server); without it, reads the recorder and filters here.
+  async _fetchHeat(force) {
+    const id = this._resolve().roles.heatmap;
+    const ent = this._state(id);
+    if (!ent || !this._hass.callWS) return;
+    const range = HEAT_RANGES.find(([k]) => k === this._heat.range) || HEAT_RANGES[1];
+    const tod = (HEAT_TOD.find(([k]) => k === this._heat.tod) || HEAT_TOD[0])[2];
+    const days = (HEAT_DAYS.find(([k]) => k === this._heat.days) || HEAT_DAYS[0])[2];
+    const zoneCells = this._heatZoneCells(this._zoneModels());
+    const key = JSON.stringify([id, range[0], this._heat.tod, this._heat.days, zoneCells]);
+    if (!force && this._heat.key === key && Date.now() - this._heat.fetchedAt < 60000) return;
+    if (this._heat.loading && this._heat.loadingKey === key) return;
+    const token = (this._heat.token || 0) + 1;
+    Object.assign(this._heat, { token, loading: true, loadingKey: key, error: null });
+    this._renderHeat();
+    const end = new Date();
+    const start = range[2] ? new Date(end.getTime() - range[2] * 1000) : null;
+    try {
+      let data = null;
+      if (this._heat.source !== "recorder") {
+        try {
+          const res = await this._hass.callWS({
+            type: "aqara_fp2/heatmap",
+            entity_id: id,
+            end: end.toISOString(),
+            ...(start ? { start: start.toISOString() } : {}),
+            ...(tod ? { hours: tod } : {}),
+            ...(days ? { weekdays: days } : {}),
+            ...(zoneCells ? { cells: zoneCells } : {}),
+          });
+          data = this._heatFromArchive(res, start);
+          this._heat.source = "archive";
+        } catch (err) {
+          if (!["unknown_command", "not_found"].includes(err?.code)) throw err;
+          this._heat.source = "recorder";
+        }
+      }
+      if (!data) data = await this._heatFromRecorder(id, range[0], start, end, tod, days, zoneCells);
+      if (token !== this._heat.token) return;
+      Object.assign(this._heat, { data, key, fetchedAt: Date.now(), lastSeen: ent.last_updated, version: (this._heat.version || 0) + 1 });
+    } catch (err) {
+      if (token === this._heat.token) this._heat.error = err?.message || String(err);
+    } finally {
+      if (token === this._heat.token) {
+        this._heat.loading = false;
+        this._renderHeat();
+      }
+    }
+  }
+
+  _emptyHeat(start, source) {
+    return {
+      cells: Array.from({ length: 4 }, () => new Float64Array(HEAT_CELLS)),
+      profile: new Float64Array(7 * 24 * 4), // [(weekday * 24 + hour) * 4 + posture]
+      samples: 0, first: null, start: start ? start.getTime() : null, source,
+    };
+  }
+
+  _heatFromArchive(res, start) {
+    const d = this._emptyHeat(start, "archive");
+    d.first = res?.first ? Date.parse(res.first) : null;
+    d.keepDays = res?.keep_days;
+    d.backfilled = res?.backfilled;
+    for (const [cell, p, secs] of res?.cells || [])
+      if (cell >= 0 && cell < HEAT_CELLS && p >= 0 && p < 4) { d.cells[p][cell] += secs; d.samples++; }
+    for (const [wd, hr, p, secs] of res?.profile || [])
+      if (wd >= 0 && wd < 7 && hr >= 0 && hr < 24 && p >= 0 && p < 4) d.profile[(wd * 24 + hr) * 4 + p] += secs;
+    return d;
+  }
+
+  // Weekday (Mon = 0) and hour in Home Assistant's time zone, cached per hour.
+  _localSlot(t) {
+    const hourKey = Math.floor(t / 3600000);
+    this._slotCache ||= new Map();
+    let slot = this._slotCache.get(hourKey);
+    if (!slot) {
+      this._slotFmt ||= new Intl.DateTimeFormat("en-GB", {
+        timeZone: this._hass.config?.time_zone || undefined, weekday: "short", hour: "numeric", hourCycle: "h23",
+      });
+      const parts = Object.fromEntries(this._slotFmt.formatToParts(new Date(hourKey * 3600000)).map((p) => [p.type, p.value]));
+      slot = [Math.max(0, WEEKDAYS.indexOf(parts.weekday)), Number(parts.hour) % 24];
+      if (this._slotCache.size > 20000) this._slotCache.clear();
+      this._slotCache.set(hourKey, slot);
+    }
+    return slot;
+  }
+
+  async _heatFromRecorder(id, rangeKey, start, end, tod, days, zoneCells) {
+    const rowsKey = `${id}|${rangeKey}`;
+    if (this._heat.rowsKey !== rowsKey || Date.now() - (this._heat.rowsAt || 0) > 60000) {
+      const res = await this._hass.callWS({
+        type: "history/history_during_period",
+        start_time: (start || new Date(end.getTime() - 3650 * 86400 * 1000)).toISOString(),
+        end_time: end.toISOString(),
+        entity_ids: [id],
+        minimal_response: true,
+        no_attributes: true,
+        significant_changes_only: false,
+        include_start_time_state: false,
+      });
+      const rows = [];
+      for (const row of res?.[id] || []) {
+        const entries = decodeHeat(row.s ?? row.state);
+        const t = row.lu ? row.lu * 1000 : Date.parse(row.last_updated || row.last_changed || "");
+        if (entries && !isNaN(t)) rows.push({ t, entries });
+      }
+      Object.assign(this._heat, { rows, rowsKey, rowsAt: Date.now() });
+    }
+    const d = this._emptyHeat(start, "recorder");
+    const zoneSet = zoneCells ? new Set(zoneCells) : null;
+    for (const { t, entries } of this._heat.rows) {
+      const [wd, hr] = this._localSlot(t);
+      if ((tod && !tod.includes(hr)) || (days && !days.includes(wd))) continue;
+      if (d.first === null || t < d.first) d.first = t;
+      d.samples++;
+      for (const e of entries) {
+        d.cells[e.posture][e.cell] += e.secs;
+        if (!zoneSet || zoneSet.has(e.cell)) d.profile[(wd * 24 + hr) * 4 + e.posture] += e.secs;
+      }
+    }
+    return d;
+  }
+
+  // Seconds per heat cell for the posture filter.
+  _heatValues() {
+    const d = this._heat.data;
+    if (!d) return null;
+    const ck = `${this._heat.version}|${this._heat.filter}`;
+    if (this._heatValuesKey === ck) return this._heatValuesCache;
+    let v;
+    if (this._heat.filter === "all") {
+      v = new Float64Array(HEAT_CELLS);
+      for (const arr of d.cells) for (let i = 0; i < HEAT_CELLS; i++) v[i] += arr[i];
+    } else v = d.cells[Number(this._heat.filter)];
+    this._heatValuesKey = ck;
+    this._heatValuesCache = v;
+    return v;
+  }
+
+  _heatLayer() {
+    const g = sv("g", { class: "heat-cells", "clip-path": "url(#grid-clip)" });
+    const values = this._heatValues();
+    this._heatSc = null;
+    if (!values) return g;
+    let min = Infinity, max = 0;
+    for (const v of values) if (v > 0) { min = Math.min(min, v); max = Math.max(max, v); }
+    if (!max) return g;
+    const sc = { min, max };
+    this._heatSc = sc;
+    const ramp = HEAT_RAMP[this._dark() ? "dark" : "light"];
+    // Log scale: a desk used all day and a doorway crossed in seconds both show.
+    const bin = (v) => (max <= min ? ramp.length - 1 : Math.min(ramp.length - 1, Math.floor((Math.log(v / min) / Math.log(max / min)) * ramp.length)));
+    const off = this._off;
+    for (let i = 0; i < HEAT_CELLS; i++) {
+      const v = values[i];
+      if (!(v > 0)) continue;
+      const x = (i % HEAT_COLS) / 2 - off, y = Math.floor(i / HEAT_COLS) / 2;
+      if (x + 0.5 <= 0 || x >= GRID) continue;
+      g.append(sv("rect", { x: (x + 0.02).toFixed(2), y: (y + 0.02).toFixed(2), width: 0.46, height: 0.46, rx: 0.06, fill: ramp[bin(v)] }));
+    }
+    return g;
+  }
+
+  _heatScale() {
+    const sc = this._heatSc;
+    const ramp = HEAT_RAMP[this._dark() ? "dark" : "light"];
+    return h("div", { class: "heat-scale", role: "img", "aria-label": sc ? `Colour scale from ${fmtDuration(sc.min)} to ${fmtDuration(sc.max)}` : "Colour scale" },
+      h("span", { class: "heat-scale-title", text: "Time spent" }),
+      h("span", { class: "heat-scale-end", text: sc ? fmtDuration(sc.min) : "–" }),
+      h("span", { class: "heat-ramp" }, ...ramp.map((c) => h("span", { style: { background: c } }))),
+      h("span", { class: "heat-scale-end", text: sc ? fmtDuration(sc.max) : "–" }));
+  }
+
+  // Zone index for a heat cell (zones are drawn in 0.5 m cells), or -1.
+  _zoneOfHeatCell(cell, zones) {
+    const ux = Math.floor((cell % HEAT_COLS) / 2) - this._off;
+    const uy = Math.floor(Math.floor(cell / HEAT_COLS) / 2);
+    if (ux < 0 || ux >= GRID || uy >= GRID) return -1;
+    return zones.findIndex((z) => z.cells[uy][ux]);
+  }
+
+  // "2.1 m out, 0.6 m left" for the centre of a heat cell, left/right as drawn.
+  _heatCellPlace(cell) {
+    const out = (Math.floor(cell / HEAT_COLS) * 25 + 12.5) / 100;
+    const side = (400 - ((cell % HEAT_COLS) * 25 + 12.5)) / 100;
+    const lat = Math.abs(side) < 0.05 ? "straight ahead" : `${Math.abs(side).toFixed(1)} m ${side > 0 ? "left" : "right"}`;
+    return `${out.toFixed(1)} m out, ${lat}`;
+  }
+
+  _bindHeatHover() {
+    const svg = this._els.svg;
+    const show = (ev) => {
+      if (this._view !== "heat" || this._edit) return;
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return;
+      const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(ctm.inverse());
+      const col = Math.floor((p.x + this._off) * 2), row = Math.floor(p.y * 2);
+      const inside = p.x >= 0 && p.x < GRID && p.y >= 0 && p.y < GRID && col >= 0 && col < HEAT_COLS && row < HEAT_ROWS;
+      const cell = inside ? row * HEAT_COLS + col : null;
+      if (cell === this._heat.hover) return;
+      this._heat.hover = cell;
+      this._renderHeatTip();
+    };
+    svg.addEventListener("pointermove", show);
+    svg.addEventListener("pointerdown", show);
+    svg.addEventListener("pointerleave", (ev) => {
+      if (ev.pointerType !== "mouse") return;
+      this._heat.hover = null;
+      this._renderHeatTip();
+    });
+  }
+
+  _renderHeatTip() {
+    const tip = this._els?.heatTip;
+    if (!tip) return;
+    const hover = this._heatHoverEl;
+    const cell = this._heat.hover;
+    const d = this._heat.data;
+    if (cell === null || !d || this._view !== "heat" || this._edit) {
+      tip.hidden = true;
+      hover?.setAttribute("visibility", "hidden");
+      return;
+    }
+    const gx = (cell % HEAT_COLS) / 2 - this._off, gy = Math.floor(cell / HEAT_COLS) / 2;
+    const per = [0, 1, 2, 3].map((p) => d.cells[p][cell]);
+    const total = this._heat.filter === "all" ? per.reduce((a, b) => a + b, 0) : per[Number(this._heat.filter)];
+    if (hover) {
+      hover.setAttribute("x", gx);
+      hover.setAttribute("y", gy);
+      hover.setAttribute("visibility", "visible");
+    }
+    const zones = this._zoneModels();
+    const zi = this._zoneOfHeatCell(cell, zones);
+    const filterName = this._heat.filter === "all" ? "" : ` ${HEAT_POSTURE_NAMES[Number(this._heat.filter)]}`;
+    const lines = [
+      h("b", { text: total >= 1 ? `${fmtDuration(total)}${filterName}` : `No time${filterName} here` }),
+      h("span", { text: `${this._heatCellPlace(cell)}${zi >= 0 ? ` · ${zones[zi].label}` : ""}` }),
+    ];
+    const split = [2, 1, 3, 0].filter((p) => per[p] >= 1).map((p) => `${HEAT_POSTURE_NAMES[p]} ${fmtDuration(per[p])}`);
+    if (this._heat.filter === "all" && split.length) lines.push(h("span", { text: split.join(" · ") }));
+    tip.replaceChildren(...lines);
+    const [px, py] = this._toPct(gx + 0.25, gy);
+    tip.style.left = `${px}%`;
+    tip.style.top = `${py}%`;
+    tip.hidden = false;
+  }
+
+  // Day-of-week by hour-of-day grid of time spent, for the room or one zone.
+  _whenChart(zones) {
+    const d = this._heat.data;
+    const f = this._heat.filter;
+    const v = new Float64Array(7 * 24);
+    for (let slot = 0; slot < 7 * 24; slot++)
+      for (let p = 0; p < 4; p++) if (f === "all" || Number(f) === p) v[slot] += d.profile[slot * 4 + p];
+    let min = Infinity, max = 0, best = -1;
+    v.forEach((x, i) => {
+      if (x >= 1) { min = Math.min(min, x); if (x > max) { max = x; best = i; } }
+    });
+    const ramp = HEAT_RAMP[this._dark() ? "dark" : "light"];
+    const bin = (x) => (max <= min ? ramp.length - 1 : Math.min(ramp.length - 1, Math.floor((Math.log(x / min) / Math.log(max / min)) * ramp.length)));
+    const slotText = (i) => `${WEEKDAYS[Math.floor(i / 24)]} ${String(i % 24).padStart(2, "0")}:00–${String((i % 24) + 1).padStart(2, "0")}:00`;
+
+    const LW = 2.2, TH = 1.1; // label column width, hour-label row height
+    const svg = sv("svg", { class: "when-svg", viewBox: `0 0 ${LW + 24} ${TH + 7}`, role: "img",
+      "aria-label": max ? `When: busiest ${slotText(best)}` : "When: no time recorded" });
+    for (const hr of [0, 6, 12, 18]) svg.append(sv("text", { class: "when-label", x: LW + hr + 0.05, y: 0.75, text: `${String(hr).padStart(2, "0")}:00` }));
+    WEEKDAYS.forEach((day, wd) => svg.append(sv("text", { class: "when-label", x: 0, y: TH + wd + 0.68, text: day })));
+    for (let i = 0; i < 7 * 24; i++) {
+      const x = LW + (i % 24), y = TH + Math.floor(i / 24);
+      svg.append(sv("rect", { class: `when-cell${v[i] >= 1 ? "" : " empty"}`, x: x + 0.05, y: y + 0.05, width: 0.9, height: 0.9, rx: 0.15,
+        fill: v[i] >= 1 ? ramp[bin(v[i])] : null, dataset: undefined, "data-slot": i }));
+    }
+    const tip = h("div", { class: "when-tip", hidden: true, role: "status" });
+    const show = (ev) => {
+      const r = ev.target.closest?.("rect[data-slot]");
+      if (!r) { tip.hidden = true; return; }
+      const i = Number(r.getAttribute("data-slot"));
+      tip.replaceChildren(h("b", { text: v[i] >= 1 ? fmtDuration(v[i]) : "No time" }), h("span", { text: slotText(i) }));
+      const box = r.getBoundingClientRect(), host = chart.getBoundingClientRect();
+      tip.style.left = `${box.left - host.left + box.width / 2}px`;
+      tip.style.top = `${box.top - host.top}px`;
+      tip.hidden = false;
+    };
+    svg.addEventListener("pointermove", show);
+    svg.addEventListener("pointerdown", show);
+    svg.addEventListener("pointerleave", () => (tip.hidden = true));
+
+    const zoneSel = h("select", { class: "sel", dataset: { heat: "zone" }, "aria-label": "Area" },
+      h("option", { value: "room", text: "Whole room" }), ...zones.map((z, i) => (z.unused ? null : h("option", { value: String(i), text: z.label }))).filter(Boolean));
+    zoneSel.value = this._heat.zone;
+    const chart = h("div", { class: "when-chart" }, svg, tip);
+    return h("div", { class: "when" },
+      h("div", { class: "row" }, h("span", { class: "row-label", text: "When" }), zoneSel,
+        h("span", { class: "when-best", text: max ? `Busiest: ${slotText(best)} (${fmtDuration(max)})` : "No time recorded" })),
+      chart);
+  }
+
+  // Person-time per zone and posture for the range, plus the busiest spots.
+  _heatPanel(zones) {
+    const wrap = h("div", { class: "heat-summary" });
+    const d = this._heat.data;
+    if (!d) {
+      wrap.append(h("div", { class: "hint", text: this._heat.loading ? "Loading history…" : "No history loaded yet." }));
+      return wrap;
+    }
+    // Unused spare zones get rows too (zone indexes must line up), but aren't shown.
+    const rows = zones.map((z) => ({ label: z.label, color: z.color, unused: z.unused, per: [0, 0, 0, 0] }));
+    const outside = { label: "Elsewhere", color: null, per: [0, 0, 0, 0] };
+    const total = [0, 0, 0, 0];
+    for (let i = 0; i < HEAT_CELLS; i++) {
+      const zi = this._zoneOfHeatCell(i, zones);
+      const row = zi >= 0 ? rows[zi] : outside;
+      for (let p = 0; p < 4; p++) {
+        const v = d.cells[p][i];
+        if (v) { row.per[p] += v; total[p] += v; }
+      }
+    }
+    const all = total.reduce((a, b) => a + b, 0);
+    if (!all) {
+      wrap.append(h("div", { class: "hint", text: d.samples ? "Nobody was tracked in this range." : `No heat-map history in the last ${this._heatRangeLabel()} yet.` }));
+      return wrap;
+    }
+    const cols = [2, 1, 3, 0].filter((p) => total[p] >= 1);
+    const fmt = (v) => (v >= 1 ? fmtDuration(v) : "–");
+    const sum = (r) => r.per.reduce((a, b) => a + b, 0);
+    const table = h("table", { class: "heat-table" },
+      h("thead", {}, h("tr", {}, h("th", { text: "Zone" }), h("th", { text: "Time" }), ...cols.map((p) => h("th", { text: p ? HEAT_POSTURE_NAMES[p][0].toUpperCase() + HEAT_POSTURE_NAMES[p].slice(1) : "Unknown" })))),
+      h("tbody", {}, ...[...rows, outside].filter((r) => (r === outside ? sum(r) >= 1 : !r.unused)).map((r) =>
+        h("tr", {},
+          h("td", {}, r.color ? h("span", { class: "zone-dot", style: { "--zc": r.color } }) : null, r.label),
+          h("td", { class: "num strong", text: fmt(sum(r)) }),
+          ...cols.map((p) => h("td", { class: "num", text: fmt(r.per[p]) }))))));
+    wrap.append(h("div", { class: "heat-table-wrap" }, table));
+
+    const values = this._heatValues();
+    const top = [];
+    for (let i = 0; i < HEAT_CELLS; i++) if (values[i] >= 1) top.push(i);
+    top.sort((a, b) => values[b] - values[a]);
+    if (top.length) {
+      wrap.append(h("div", { class: "heat-top" },
+        h("span", { class: "row-label", text: `Busiest spots${this._heat.filter === "all" ? "" : ` (${HEAT_POSTURE_NAMES[Number(this._heat.filter)]})`}` }),
+        h("ol", {}, ...top.slice(0, 3).map((i) => {
+          const zi = this._zoneOfHeatCell(i, zones);
+          return h("li", {}, h("b", { text: fmtDuration(values[i]) }), ` ${this._heatCellPlace(i)}${zi >= 0 ? `, ${zones[zi].label}` : ""}`);
+        }))));
+    }
+    wrap.append(this._whenChart(zones));
+    const notes = ["Times are person-time: two people for an hour count as 2 h."];
+    if (d.first && (d.start === null || d.first - d.start > 3600 * 1000))
+      notes.push(d.source === "archive"
+        ? `History starts ${new Date(d.first).toLocaleString()}.`
+        : `History starts ${new Date(d.first).toLocaleString()}: the recorder only keeps its keep_days. The Aqara FP2 integration's heat-map history keeps it longer.`);
+    if (!this._mapConfig?.posture_reports) notes.push("Posture reports are off on the sensor, so posture shows as unknown.");
+    wrap.append(h("div", { class: "hint small", text: notes.join(" ") }));
+    return wrap;
+  }
+
+  // ---------- editor ----------
+
+  _startEdit() {
+    if (!this._mapConfig) return;
+    const off = this._off;
+    const layers = {};
+    for (const k of ["edge", "interference", "exit"]) layers[k] = hexToCells(this._mapConfig[LAYERS[k].key], off);
+    // Firmware that can store zone names reports yaml_label.
+    const zones = (this._mapConfig.zones || []).map((z) => ({
+      cells: hexToCells(z.grid, off),
+      sensitivity: z.sensitivity || 2,
+      label: z.label || "",
+      yamlLabel: z.yaml_label ?? "",
+      canRename: "yaml_label" in z,
+      slot: z.slot || 0,
+      color: z.color || 0,
+      type: z.type || "",
+      canType: "type" in z, // firmware with zone types
+      names: Object.values(z.entities || {}).filter(Boolean), // YAML names of its entities
+      adding: false,
+    }));
+    const names = new Set((this._mapConfig.zones || []).flatMap((z) => [z.label, z.yaml_label, z.name]).filter(Boolean).map((v) => v.trim().toLowerCase()));
+    this._draftZones = this._draftZones.filter((d) => !names.has(d.label.trim().toLowerCase()));
+    const firstInUse = zones.findIndex((z) => !z.slot || this._slotInUse(z));
+    this._edit = {
+      layer: zones.length || this._draftZones.length ? "zones" : "edge",
+      zone: firstInUse,
+      layers,
+      zones,
+      drafts: this._draftZones,
+      orig: {
+        layers: Object.fromEntries(Object.entries(layers).map(([k, v]) => [k, cloneCells(v)])),
+        zones: zones.map((z) => ({ cells: cloneCells(z.cells), sensitivity: z.sensitivity, label: z.label, color: z.color, type: z.type, inUse: !z.slot || this._slotInUse(z) })),
+        objects: this._mapConfig.objects_settable ? JSON.parse(JSON.stringify(this._mapConfig.objects || [])) : null,
+        mount: this._mapConfig.mount_settable ? mountName(this._mapConfig.mounting_position) : null,
+        lr: !!this._mapConfig.left_right_reverse,
+        settings: this._mapConfig.settings_settable && this._mapConfig.settings ? JSON.parse(JSON.stringify(this._mapConfig.settings)) : null,
+      },
+      rev: 0,
+      saving: false,
+      error: null,
+      confirmReset: false,
+      confirmDiscard: false,
+      yaml: null,
+      tool: "brush", // brush | box | move
+      undo: [],
+      redo: [],
+      baseMap: this._mapConfig, // the map this edit started from, for the check on Save
+      mount: this._mapConfig.mount_settable ? mountName(this._mapConfig.mounting_position) : null,
+      lr: !!this._mapConfig.left_right_reverse,
+      settings: this._mapConfig.settings_settable && this._mapConfig.settings ? JSON.parse(JSON.stringify(this._mapConfig.settings)) : null,
+      objects: this._mapConfig.objects_settable ? JSON.parse(JSON.stringify(this._mapConfig.objects || [])) : null,
+      objSel: -1,
+      conflict: null,
+      forceSave: false,
+      restore: null,
+    };
+    this._edit.restore = this._readStash();
+    this._watchWindow(true);
+    this._setTracking(true, true);
+    this._panelSig = null;
+    this._renderStatic(true);
+    this._renderEditor();
+    this._renderPanels();
+  }
+
+  _cancelEdit() {
+    this._edit = null;
+    this._clearStash();
+    this._watchWindow(false);
+    this._els.editor.hidden = true;
+    this._panelSig = null;
+    this._renderStatic(true);
+    this._renderPanels();
+  }
+
+  // Cancel, asking first when there are unsaved changes.
+  _requestCancel() {
+    const e = this._edit;
+    if (!e) return;
+    if (!this._changes().count || e.confirmDiscard) {
+      this._cancelEdit();
+      return;
+    }
+    e.confirmDiscard = true;
+    e.confirmReset = false;
+    this._renderEditor();
+  }
+
+  // ---------- undo ----------
+
+  // Everything the editor can change, for one undo step.
+  _snapshot() {
+    const e = this._edit;
+    return {
+      layer: e.layer,
+      zone: e.zone,
+      mount: e.mount,
+      lr: e.lr,
+      settings: e.settings ? JSON.parse(JSON.stringify(e.settings)) : null,
+      layers: Object.fromEntries(Object.entries(e.layers).map(([k, v]) => [k, cloneCells(v)])),
+      objects: e.objects ? JSON.parse(JSON.stringify(e.objects)) : null,
+      objSel: e.objSel,
+      zones: e.zones.map((z) => ({
+        cells: cloneCells(z.cells), sensitivity: z.sensitivity, label: z.label, color: z.color || 0, type: z.type || "", adding: !!z.adding,
+        beforeAdd: z.beforeAdd ? { label: z.beforeAdd.label, cells: cloneCells(z.beforeAdd.cells), type: z.beforeAdd.type || "", sensitivity: z.beforeAdd.sensitivity } : null,
+      })),
+      drafts: e.drafts.map((d) => ({ cells: cloneCells(d.cells), sensitivity: d.sensitivity, label: d.label, type: d.type || "" })),
+    };
+  }
+
+  _restoreSnapshot(snap) {
+    const e = this._edit;
+    e.layer = snap.layer;
+    e.zone = snap.zone;
+    // The cells are in the snapshot's mount's columns.
+    if ("mount" in snap && snap.mount !== e.mount) {
+      e.mount = snap.mount;
+      this._rebaseOrig();
+    }
+    if ("lr" in snap) e.lr = snap.lr;
+    if (snap.settings && e.settings) e.settings = JSON.parse(JSON.stringify(snap.settings));
+    if (snap.objects && e.objects) {
+      e.objects = JSON.parse(JSON.stringify(snap.objects));
+      e.objSel = snap.objSel < e.objects.length ? snap.objSel : -1;
+    }
+    for (const k of Object.keys(snap.layers)) e.layers[k] = cloneCells(snap.layers[k]);
+    snap.zones.forEach((sz, i) => {
+      const z = e.zones[i];
+      if (!z) return;
+      Object.assign(z, { cells: cloneCells(sz.cells), sensitivity: sz.sensitivity, label: sz.label, color: sz.color || 0, type: sz.type || "", adding: sz.adding });
+      if (sz.beforeAdd) z.beforeAdd = { label: sz.beforeAdd.label, cells: cloneCells(sz.beforeAdd.cells), type: sz.beforeAdd.type || "", sensitivity: sz.beforeAdd.sensitivity };
+      else delete z.beforeAdd;
+    });
+    // In place: the card keeps new YAML-only zones between edits in this array.
+    e.drafts.splice(0, e.drafts.length, ...snap.drafts.map((d) => ({ ...d, cells: cloneCells(d.cells) })));
+    e.yaml = null;
+    e.error = null;
+    e.conflict = null;
+  }
+
+  // Call just before a change: it becomes one undo step.
+  _record() {
+    const e = this._edit;
+    e.undo.push(this._snapshot());
+    if (e.undo.length > 100) e.undo.shift();
+    e.redo.length = 0;
+    e.conflict = null;
+    this._stashSoon();
+  }
+
+  // The editor's grids hold user columns for the mount in use. Another mount
+  // shows another 14 of the radar's 16 columns: read every grid back in
+  // radar columns and out again for the new one, so nothing moves in the room.
+  _setMount(mount) {
+    const e = this._edit, m = this._mapConfig;
+    if (!e || !MOUNT_OFFSETS.hasOwnProperty(mount) || mount === e.mount) return;
+    const from = this._off, to = MOUNT_OFFSETS[mount];
+    const conv = (cells, base) => hexToCells(cellsToHex(cells, from, base), to);
+    for (const k of ["edge", "interference", "exit"]) e.layers[k] = conv(e.layers[k], m[LAYERS[k].key]);
+    e.zones.forEach((z, i) => {
+      z.cells = conv(z.cells, m.zones[i].grid);
+      if (z.beforeAdd) z.beforeAdd.cells = conv(z.beforeAdd.cells, m.zones[i].grid);
+    });
+    e.drafts.forEach((d) => (d.cells = conv(d.cells, null)));
+    e.mount = mount;
+    this._rebaseOrig();
+  }
+
+  // The map as the editor opened it, in the columns of the mount in use.
+  _rebaseOrig() {
+    const e = this._edit, m = this._mapConfig, off = this._off;
+    for (const k of ["edge", "interference", "exit"]) e.orig.layers[k] = hexToCells(m[LAYERS[k].key], off);
+    e.orig.zones.forEach((oz, i) => (oz.cells = hexToCells(m.zones[i].grid, off)));
+  }
+
+  // Painted cells in radar columns this mount doesn't show (the radar ignores
+  // them there), by grid name.
+  _cellsOutsideMount() {
+    const e = this._edit, m = this._mapConfig, off = this._off;
+    let mask = 0;
+    for (let x = 0; x < GRID; x++) mask |= 1 << (15 - (x + off));
+    const outside = (hex) => {
+      let n = 0;
+      if (typeof hex !== "string") return 0;
+      for (let y = 0; y < GRID; y++) {
+        let w = (parseInt(hex.substr(y * 4, 4), 16) || 0) & ~mask & 0xffff;
+        while (w) { n += w & 1; w >>= 1; }
+      }
+      return n;
+    };
+    const out = [];
+    for (const k of ["edge", "interference", "exit"]) {
+      const n = outside(cellsToHex(e.layers[k], off, m[LAYERS[k].key]));
+      if (n) out.push(`${LAYERS[k].label} (${n})`);
+    }
+    e.zones.forEach((z, i) => {
+      const n = outside(cellsToHex(z.cells, off, m.zones[i].grid));
+      if (n) out.push(`${z.label.trim() || m.zones[i].label || `Zone ${i + 1}`} (${n})`);
+    });
+    return out;
+  }
+
+  _undo(redo) {
+    const e = this._edit;
+    if (!e || e.saving) return;
+    const from = redo ? e.redo : e.undo, to = redo ? e.undo : e.redo;
+    if (!from.length) return;
+    to.push(this._snapshot());
+    this._restoreSnapshot(from.pop());
+    e.confirmDiscard = false;
+    e.rev++;
+    this._stashSoon();
+    this._renderStatic();
+    this._renderEditor();
+  }
+
+  // ---------- unsaved edits ----------
+
+  // An edit in progress is kept in sessionStorage while the card is away (a
+  // dashboard view change, a reload), so it can be restored. Per device, and
+  // only on the map it was made on.
+  _stashKey() {
+    const id = this._resolve().deviceId;
+    return id ? `aqara-fp2-card:edit:${id}` : null;
+  }
+
+  _mapSig(map) {
+    return JSON.stringify([
+      map?.mounting_position ?? null, !!map?.left_right_reverse, map?.settings ?? null, map?.objects ?? null,
+      ...["edge_grid", "interference_grid", "exit_grid"].map((k) => map?.[k] ?? null),
+      ...(map?.zones || []).map((z) => [z.grid ?? null, z.label ?? "", z.sensitivity ?? 2]),
+    ]);
+  }
+
+  _stashSoon() {
+    clearTimeout(this._stashTimer);
+    this._stashTimer = setTimeout(() => this._writeStash(), 500);
+  }
+
+  _writeStash() {
+    clearTimeout(this._stashTimer);
+    const key = this._stashKey(), e = this._edit;
+    if (!key || !e) return;
+    try {
+      if (this._changes().count) sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), base: this._mapSig(e.baseMap), snap: this._snapshot() }));
+      else sessionStorage.removeItem(key);
+    } catch (_) {
+      // No storage (a private window, blocked site data): nothing to restore later.
+    }
+  }
+
+  _readStash() {
+    const key = this._stashKey();
+    if (!key) return null;
+    try {
+      const s = JSON.parse(sessionStorage.getItem(key) || "null");
+      if (s?.snap && s.base === this._mapSig(this._mapConfig) && s.snap.zones?.length === (this._mapConfig?.zones || []).length) return s;
+      if (s) sessionStorage.removeItem(key);
+    } catch (_) {
+      // Unreadable or unavailable: start fresh.
+    }
+    return null;
+  }
+
+  _clearStash() {
+    clearTimeout(this._stashTimer);
+    const key = this._stashKey();
+    try {
+      if (key) sessionStorage.removeItem(key);
+    } catch (_) {
+      // nothing kept
+    }
+  }
+
+  // While editing: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y, and a prompt before the
+  // tab is closed or reloaded with changes unsaved.
+  _watchWindow(on) {
+    if (on && !this._winHandlers) {
+      const keydown = (ev) => {
+        if (!this._edit || !this.isConnected || !(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+        const t = ev.composedPath()[0];
+        if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
+        const k = (ev.key || "").toLowerCase();
+        if (k === "z" && !ev.shiftKey) this._undo(false);
+        else if ((k === "z" && ev.shiftKey) || k === "y") this._undo(true);
+        else return;
+        ev.preventDefault();
+      };
+      const beforeunload = (ev) => {
+        if (!this._edit || this._edit.saving || !this._changes().count) return;
+        this._writeStash();
+        ev.preventDefault();
+        ev.returnValue = "";
+      };
+      window.addEventListener("keydown", keydown);
+      window.addEventListener("beforeunload", beforeunload);
+      this._winHandlers = { keydown, beforeunload };
+    } else if (!on && this._winHandlers) {
+      window.removeEventListener("keydown", this._winHandlers.keydown);
+      window.removeEventListener("beforeunload", this._winHandlers.beforeunload);
+      this._winHandlers = null;
+    }
+  }
+
+  // ---------- guided setup ----------
+
+  _guideTo(step) {
+    const e = this._edit;
+    if (!e) return;
+    const g = GUIDE[step];
+    e.guide = { step, name: e.guide?.name };
+    if (g.tab && (g.tab !== "sensor" || e.mount || e.settings) && (g.tab !== "objects" || e.objects)) e.layer = g.tab;
+    if (g.tool) e.tool = g.tool;
+    e.rev++;
+    this._renderStatic();
+    this._renderEditor();
+  }
+
+  // The guide's bar at the top of the editor.
+  _guideBar(e, btn) {
+    const g = GUIDE[e.guide.step], last = e.guide.step === GUIDE.length - 1;
+    const r = this._resolve();
+    const kids = [h("div", {}, h("b", { text: `Setup, step ${e.guide.step + 1} of ${GUIDE.length}: ${g.title}. ` }), g.text)];
+    if (g.key === "name") {
+      const input = h("input", { type: "text", maxlength: 60, "aria-label": "Sensor name", placeholder: r.device?.name || "Aqara FP2" });
+      input.value = e.guide.name ?? (r.device?.name_by_user || r.device?.name || "");
+      input.addEventListener("input", () => (e.guide.name = input.value));
+      kids.push(h("div", { class: "row zone-name-row" }, h("span", { class: "row-label", text: "Name" }), input));
+    }
+    kids.push(h("div", { class: "row" },
+      e.guide.step ? btn({ dataset: { act: "guide-back" } }, icon("mdi:chevron-left"), "Back") : null,
+      last ? h("button", { class: "btn primary", dataset: { act: "guide-finish" } }, icon("mdi:check"), this._changes().count ? "Save and finish" : "Finish")
+        : h("button", { class: "btn primary", dataset: { act: "guide-next" } }, "Next", icon("mdi:chevron-right")),
+      h("span", { class: "spacer" }),
+      btn({ class: "btn subtle", dataset: { act: "guide-exit" } }, "Leave the setup")));
+    return h("div", { class: "note guide" }, ...kids);
+  }
+
+  // The name step renames the device in Home Assistant (needs an admin).
+  async _guideApplyName(e) {
+    const r = this._resolve();
+    const name = (e.guide?.name ?? "").trim();
+    if (!r.deviceId || !this._hass.callWS || !name || name === (r.device?.name_by_user || r.device?.name)) return;
+    try {
+      await this._hass.callWS({ type: "config/device_registry/update", device_id: r.deviceId, name_by_user: name });
+      this._toast(`Renamed to ${name}`);
+    } catch (err) {
+      this._toast(`Couldn't rename it: ${err?.message || err}`);
+    }
+  }
+
+  // ---------- export / import ----------
+
+  // The map saved on the sensor, as a file: grids in the radar's own
+  // columns, so another sensor can take it whatever its mount.
+  _exportMap() {
+    const m = this._mapConfig;
+    if (!m) return;
+    const r = this._resolve();
+    const data = {
+      format: "aqara-fp2-map", version: 1, exported: new Date().toISOString(), sensor: r.device?.name_by_user || r.device?.name || "",
+      mounting_position: m.mounting_position, left_right_reverse: !!m.left_right_reverse, settings: m.settings || null,
+      edge_grid: m.edge_grid, exit_grid: m.exit_grid, interference_grid: m.interference_grid,
+      zones: (m.zones || []).map((z, i) => ({ index: z.index ?? i, label: z.label_overridden ? z.label : "", sensitivity: z.sensitivity, color: z.color || 0, type: z.type || "", grid: z.grid, slot: z.slot || 0 })),
+      objects: m.objects || [],
+    };
+    const slug = (data.sensor || "fp2").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+    const a = h("a", { href: url, download: `fp2-map-${slug || "sensor"}.json` });
+    this.shadowRoot.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  // A file from Export, into the editor as changes; Save stores them.
+  _importMap(text) {
+    const e = this._edit;
+    if (!e) return;
+    let d;
+    try {
+      d = JSON.parse(text);
+    } catch (_) {
+      this._toast("That file isn't a map: not JSON");
+      return;
+    }
+    if (d?.format !== "aqara-fp2-map") {
+      this._toast("That file isn't an Aqara FP2 map export");
+      return;
+    }
+    this._record();
+    if (e.mount && d.mounting_position) this._setMount(mountName(d.mounting_position));
+    if (e.mount && typeof d.left_right_reverse === "boolean") e.lr = d.left_right_reverse;
+    const off = this._off;
+    for (const k of ["edge", "interference", "exit"]) if (typeof d[LAYERS[k].key] === "string") e.layers[k] = hexToCells(d[LAYERS[k].key], off);
+    let zones = 0, skipped = 0;
+    for (const z of d.zones || []) {
+      const ez = e.zones[z.index];
+      if (!ez || typeof z.grid !== "string") {
+        if (typeof z.grid === "string" && countCells(hexToCells(z.grid, off))) skipped++;
+        continue;
+      }
+      ez.cells = hexToCells(z.grid, off);
+      if ([1, 2, 3].includes(z.sensitivity)) ez.sensitivity = z.sensitivity;
+      // An empty name in the file means the zone's YAML name.
+      if (ez.canRename && typeof z.label === "string") ez.label = z.label || ez.yamlLabel || ez.label;
+      if (Number.isInteger(z.color) && z.color >= 0 && z.color <= 10) ez.color = z.color;
+      if (ez.canType && typeof z.type === "string" && (z.type === "" || z.type in ZONE_TYPES)) ez.type = z.type;
+      if (countCells(ez.cells)) zones++;
+    }
+    if (e.settings && d.settings) for (const k of Object.keys(e.settings)) if (k in d.settings && d.settings[k] != null) e.settings[k] = d.settings[k];
+    let objects = 0;
+    if (e.objects && Array.isArray(d.objects)) {
+      e.objects = d.objects.filter((o) => o && OBJECT_TYPES.some(([k]) => k === o.type)).slice(0, OBJECTS_MAX)
+        .map((o) => ({ type: o.type, x: o.x | 0, y: o.y | 0, w: Math.max(1, o.w | 0), h: Math.max(1, o.h | 0), rot: (o.rot | 0) % 4, label: String(o.label || "").slice(0, 15) }));
+      e.objSel = -1;
+      objects = e.objects.length;
+    }
+    e.rev++;
+    this._renderStatic();
+    this._renderEditor();
+    this._toast(`Imported ${zones} zone${zones === 1 ? "" : "s"} and ${objects} object${objects === 1 ? "" : "s"}${skipped ? ` (${skipped} zone${skipped === 1 ? "" : "s"} this sensor has no room for)` : ""}. Press Save to store it.`);
+  }
+
+  // The Objects tab: add from the palette, pick one to rename, rotate,
+  // delete, or turn into a zone, entrance or interference.
+  _objectRows(e, btn) {
+    const out = [];
+    if (e.objects.length)
+      out.push(h("div", { class: "zone-picker" },
+        ...e.objects.map((o, i) => h("button", { class: `zone-pick${e.objSel === i ? " active" : ""}`, dataset: { obj: String(i) } },
+          icon(objectType(o.type)[2]), h("span", { text: o.label || objectType(o.type)[1] })))));
+    out.push(h("div", { class: "hint small", text: `${e.objects.length} of ${OBJECTS_MAX} objects. Add one from the row above the map, then drag it into place.` }));
+    const o = e.objects[e.objSel];
+    if (!o) return out;
+    const input = h("input", { type: "text", maxlength: 15, placeholder: objectType(o.type)[1], "aria-label": "Object name", spellcheck: "false" });
+    input.value = o.label || "";
+    let recorded = false;
+    input.addEventListener("focus", () => (recorded = false));
+    input.addEventListener("input", () => {
+      if (!recorded) {
+        this._record();
+        recorded = true;
+      }
+      o.label = input.value;
+      this._stashSoon();
+      this._refreshSaveButton();
+    });
+    // In place: a rebuild here would lose the click that took the focus.
+    input.addEventListener("change", () => {
+      e.rev++;
+      this._renderStatic();
+      const chip = this._els.editor.querySelector(`.zone-pick[data-obj="${e.objSel}"] span`);
+      if (chip) chip.textContent = o.label || objectType(o.type)[1];
+    });
+    out.push(h("div", { class: "row zone-name-row" }, h("span", { class: "row-label", text: "Name" }), input));
+    const shortcut = OBJECT_SHORTCUTS[o.type];
+    out.push(h("div", { class: "row" },
+      btn({ dataset: { act: "obj-rotate" } }, icon("mdi:rotate-right"), "Rotate"),
+      shortcut ? btn({ dataset: { act: shortcut[0] } }, icon(shortcut[1]), shortcut[2]) : null,
+      btn({ dataset: { act: "obj-delete" } }, icon("mdi:delete-outline"), "Delete")));
+    return out;
+  }
+
+  // The Sensor tab's settings. Segments go through the normal click path;
+  // number fields update in place on change (a rebuild would lose the click
+  // that took the focus away).
+  _settingsRows(e) {
+    const st = e.settings, ys = this._mapConfig.yaml_settings || {};
+    const row = (label, ...kids) => h("div", { class: "row" }, h("span", { class: "row-label", text: label }), ...kids);
+    const seg = (key, opts) => h("div", { class: "segs small", role: "radiogroup", "aria-label": key.replace(/_/g, " ") },
+      ...opts.map(([v, l]) => h("button", { class: `seg${st[key] === v ? " active" : ""}`, role: "radio", "aria-checked": String(st[key] === v), dataset: { setting: key, value: String(v) } }, l)));
+    const num = (key, sub, label) => {
+      const [lo, hi] = SETTING_NUMBERS[sub || key];
+      const cur = sub ? st[key]?.[sub] : st[key];
+      const input = h("input", { type: "number", class: "num", min: lo, max: hi, step: 1, placeholder: "not set", "aria-label": label });
+      input.value = cur ?? "";
+      input.addEventListener("change", () => {
+        const v = Number(input.value);
+        if (!Number.isInteger(v) || v < lo || v > hi) {
+          input.value = cur ?? "";
+          this._toast(`${label} must be ${lo}–${hi} cm`);
+          return;
+        }
+        this._record();
+        if (sub) st[key] = { width: 200, length: 200, ...(st[key] || {}), [sub]: v };  // the radar's default for the other side
+        else st[key] = v;
+        e.rev++;
+        this._stashSoon();
+        this._refreshSaveButton();
+      });
+      return input;
+    };
+    const fromYaml = (key, fmt) => (ys[key] == null ? "not set" : fmt ? fmt(ys[key]) : String(ys[key]));
+    const out = [h("div", { class: "subhead", text: "Detection" }),
+      row("Room sensitivity", seg("presence_sensitivity", [[1, "Low"], [2, "Medium"], [3, "High"]])),
+      row("Fall sensitivity", seg("fall_detection_sensitivity", [[0, "0"], [1, "1"], [2, "2"], [3, "3"]]))];
+    if (this._mapConfig.pet_filter) out.push(h("div", { class: "hint small", text: "The pet filter is on: the radar holds the room sensitivity at High, and a new one applies once the filter is off." }));
+    out.push(h("div", { class: "subhead", text: "Sleep Monitoring" }),
+      row("Bed size", num("sleep_zone_size", "width", "Bed width"), h("span", { text: "×" }), num("sleep_zone_size", "length", "Bed length"), h("span", { class: "row-label", text: "cm (width × length)" })),
+      row("Bed position", seg("sleep_mount_position", [[0, "Centred"], [1, "Shifted 1"], [2, "Shifted 2"]])),
+      row("Mattress height", num("sleep_bed_height", null, "Mattress height"), h("span", { class: "row-label", text: "cm" })),
+      row("Ceiling height", num("overhead_height", null, "Ceiling height"), h("span", { class: "row-label", text: "cm" })),
+      h("div", { class: "hint small", text:
+        `Used in Sleep Monitoring; the ceiling height also in Fall Detection. Shifted moves the bed region a quarter of its width to one side. Blank: not set, so the radar keeps the last value it was given. In the YAML: room ${["", "low", "medium", "high"][ys.presence_sensitivity] || "?"}, fall ${fromYaml("fall_detection_sensitivity")}, bed ${fromYaml("sleep_zone_size", (z) => `${z.width} × ${z.length} cm`)}, mattress ${fromYaml("sleep_bed_height", (v) => `${v} cm`)}, ceiling ${fromYaml("overhead_height", (v) => `${v} cm`)}.` }));
+    return out;
+  }
+
+  // The editor's zone chips: live occupancy, updated in place so typing in
+  // the name field keeps its focus.
+  _refreshEditorLive(zones) {
+    for (const el of this._els.editor.querySelectorAll(".zone-pick[data-zone] .zone-live")) {
+      const pick = el.closest(".zone-pick");
+      const z = zones[Number(pick.dataset.zone)];
+      const text = z ? liveText(z) : "";
+      if (el.textContent !== text) el.textContent = text;
+      pick.classList.toggle("occupied", !!(z && (z.occupied || z.people)));
+    }
+  }
+
+  // Whether what this save would write changed on the sensor since the editor
+  // opened (Auto-detect, another dashboard, a new install): the names of those
+  // grids and zones, and the sensor's map; else null. Can't tell: null.
+  async _checkConflict(e, ch) {
+    const r = this._resolve();
+    let now;
+    try {
+      const res = await this._hass.callService("esphome", `${r.servicePrefix}_get_map_config`, {}, undefined, false, true);
+      now = res?.response;
+    } catch (err) {
+      console.warn("[FP2 card] get_map_config before saving failed", err);
+      return null;
+    }
+    if (!now) return null;
+    const base = e.baseMap || {};
+    if ((now.zones || []).length !== (base.zones || []).length) return { names: ["the list of zones"], map: now };
+    const names = [];
+    if (ch.mount && (now.mounting_position !== base.mounting_position || !!now.left_right_reverse !== !!base.left_right_reverse)) names.push("the mount");
+    // Another mount on the sensor means other columns: the grids can't be compared.
+    if (now.mounting_position !== base.mounting_position && !names.length) return { names: ["the mount"], map: now };
+    for (const k of ch.settings || []) if (!sameSetting(now.settings?.[k], base.settings?.[k])) names.push(k.replace(/_/g, " "));
+    if (ch.objects && !sameSetting(now.objects, base.objects)) names.push("the objects");
+    for (const k of ch.layers) if ((now[LAYERS[k].key] ?? null) !== (base[LAYERS[k].key] ?? null)) names.push(LAYERS[k].label);
+    for (const i of ch.zones) {
+      const a = now.zones[i], b = base.zones[i];
+      if (a.grid !== b.grid || (a.label || "") !== (b.label || "") || (a.sensitivity || 2) !== (b.sensitivity || 2) || (a.color || 0) !== (b.color || 0) ||
+          (a.type || "") !== (b.type || ""))
+        names.push(b.label || e.zones[i].label.trim() || `Zone ${i + 1}`);
+    }
+    return names.length ? { names, map: now } : null;
+  }
+
+  _changes() {
+    const e = this._edit;
+    const layers = ["edge", "interference", "exit"].filter((k) => !sameCells(e.layers[k], e.orig.layers[k]));
+    const zones = e.zones
+      .map((z, i) => i)
+      .filter((i) => !sameCells(e.zones[i].cells, e.orig.zones[i].cells) || e.zones[i].sensitivity !== e.orig.zones[i].sensitivity ||
+        e.zones[i].label.trim() !== e.orig.zones[i].label || (e.zones[i].color || 0) !== (e.orig.zones[i].color || 0) ||
+        (e.zones[i].type || "") !== (e.orig.zones[i].type || ""));
+    const mount = e.mount !== e.orig.mount || e.lr !== e.orig.lr;
+    const settings = e.settings ? Object.keys(e.settings).filter((k) => !sameSetting(e.settings[k], e.orig.settings[k])) : [];
+    const objects = !!e.objects && !sameSetting(e.objects, e.orig.objects);
+    return { layers, zones, mount, settings, objects, count: layers.length + zones.length + (mount ? 1 : 0) + settings.length + (objects ? 1 : 0) };
+  }
+
+  // The selected zone in the editor: one of the sensor's, or a new one.
+  _editZone() {
+    const e = this._edit;
+    return e.zone < e.zones.length ? e.zones[e.zone] : e.drafts[e.zone - e.zones.length] || null;
+  }
+
+  // The cells being painted, or null on the Zones tab with no zone yet.
+  _activeCells() {
+    const e = this._edit;
+    if (e.layer === "sensor" || e.layer === "objects") return null;
+    return e.layer === "zones" ? this._editZone()?.cells || null : e.layers[e.layer];
+  }
+
+  _renderEditor() {
+    const e = this._edit;
+    const el = this._els.editor;
+    if (!e) {
+      el.hidden = true;
+      this._els.editbar.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    this._els.editbar.hidden = false;
+    const top = [];
+    const zones = this._zoneModels(true);
+    const canSave = this._hasService("set_map_config");
+    const ch = this._changes();
+    const btn = (props, ...kids) => h("button", { class: "btn", ...props }, ...kids);
+    const children = [];
+
+    if (e.guide) top.push(this._guideBar(e, btn));
+    const tabs = [["zones", "Zones", LAYERS.zones.icon], ["edge", "Excluded", LAYERS.edge.icon], ["interference", "Interference", LAYERS.interference.icon], ["exit", "Entrances", LAYERS.exit.icon]];
+    if (e.objects) tabs.push(["objects", "Objects", LAYERS.objects.icon]);
+    if (e.mount || e.settings) tabs.push(["sensor", "Sensor", "mdi:cog-outline"]);
+    top.push(h("div", { class: "segs", role: "tablist" },
+      ...tabs.map(([k, label, ic]) => h("button", { class: `seg${e.layer === k ? " active" : ""}`, role: "tab", "aria-selected": String(e.layer === k), dataset: { tab: k } }, icon(ic), label))));
+
+    const hints = {
+      zones: zones.some((z) => !z.unused)
+        ? "Draw the selected zone on the map: start on a painted cell to erase. Each zone is one area with its own entities: for another desk or area, use Add zone."
+        : "No zones yet. Use Add zone to draw one.",
+      edge: "Cells the radar ignores, such as space outside the room or behind a wall. Start on a painted cell to erase. Leave empty to track everywhere. Room: drag the room's outline, and everything outside it is excluded.",
+      interference: "Spots with moving objects (fans, curtains, plants) that cause false targets. Start on a painted cell to erase.",
+      exit: "Doorways. People leaving through these cells are cleared faster. Start on a painted cell to erase.",
+      objects: "Furniture, doors and windows, so the map is easier to read. Drag an object to move it and its corner to resize it. They are saved on the sensor.",
+      sensor: "How the sensor is mounted. Zones and areas stay where they are in the room; the map shows the part the radar covers for this mount.",
+    };
+    children.push(h("div", { class: "hint", text: hints[e.layer] }));
+
+    if (e.restore) {
+      const at = new Date(e.restore.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      children.push(h("div", { class: "note" },
+        h("div", {}, h("b", { text: "Unsaved changes. " }), `You left this map with changes at ${at}, before saving them.`),
+        h("div", { class: "row" },
+          btn({ dataset: { act: "restore-yes" } }, icon("mdi:restore"), "Restore them"),
+          btn({ dataset: { act: "restore-no" } }, "Discard"))));
+    }
+
+    if (e.layer === "sensor" && e.mount) {
+      const yamlMount = mountName(this._mapConfig.yaml_mounting_position);
+      const yamlLr = !!this._mapConfig.yaml_left_right_reverse;
+      children.push(h("div", { class: "row" }, h("span", { class: "row-label", text: "Mounting" }),
+        h("div", { class: "segs small", role: "radiogroup", "aria-label": "Mounting" },
+          ...MOUNTS.map(([k, l, ic]) => h("button", { class: `seg${e.mount === k ? " active" : ""}`, role: "radio", "aria-checked": String(e.mount === k), dataset: { mount: k } }, icon(ic), l)))));
+      children.push(h("div", { class: "row" }, h("span", { class: "row-label", text: "Mirror left and right" }),
+        h("div", { class: "segs small", role: "radiogroup", "aria-label": "Mirror left and right" },
+          ...[[false, "Off"], [true, "On"]].map(([v, l]) => h("button", { class: `seg${e.lr === v ? " active" : ""}`, role: "radio", "aria-checked": String(e.lr === v), dataset: { mirror: String(v) } }, l)))));
+      children.push(h("div", { class: "hint small", text:
+        `Mirror if people move the wrong way across the map. In the YAML: ${MOUNTS.find(([k]) => k === yamlMount)[1].toLowerCase()}, mirror ${yamlLr ? "on" : "off"}. A change is saved on the sensor and replaces the YAML ones until they change.` }));
+      const outside = this._cellsOutsideMount();
+      if (outside.length) children.push(h("div", { class: "warn", text: `Outside what this mount covers, so the radar ignores them: ${outside.join(", ")}.` }));
+    }
+    if (e.layer === "sensor" && e.settings) children.push(...this._settingsRows(e));
+    if (e.layer === "sensor")
+      children.push(h("div", { class: "subhead", text: "Copy the map" }),
+        h("div", { class: "row" },
+          btn({ dataset: { act: "export" }, title: "Download the map saved on the sensor as a file" }, icon("mdi:download"), "Export"),
+          btn({ dataset: { act: "import" }, title: "Load a map file into the editor; Save stores it on this sensor" }, icon("mdi:upload"), "Import")),
+        h("div", { class: "hint small", text: "Export saves the sensor's map (zones, areas, objects, mount and settings) as a file, for a backup or another sensor. Import loads one into the editor; nothing changes on the sensor until you Save." }));
+    if (e.layer === "objects") children.push(...this._objectRows(e, btn));
+
+    // Drawing tools, for every tab but Sensor. Shift while drawing does the opposite.
+    const tools = [["brush", "Brush", "mdi:brush", "Paint cell by cell"], ["box", "Box", "mdi:selection-drag", "Drag a rectangle"],
+      ["move", "Move", "mdi:cursor-move", e.layer === "zones" ? "Drag the whole zone" : "Drag the whole layer"]];
+    if (e.layer === "edge") tools.push(["room", "Room", "mdi:floor-plan", "Drag the room's outline: everything outside it is excluded"]);
+    else if (e.tool === "room") e.tool = "brush";
+    // The row above the map: the drawing tools (or, on Objects, the palette),
+    // then undo, redo and Save, so nothing needs a scroll while drawing.
+    const full = e.objects && e.objects.length >= OBJECTS_MAX;
+    const lead = e.layer === "objects"
+      ? h("div", { class: "segs small obj-palette", role: "group", "aria-label": "Add an object" },
+        ...OBJECT_TYPES.map(([k, l, ic]) => h("button", { class: "seg obj-add", dataset: { addObject: k }, disabled: full, title: full ? `At most ${OBJECTS_MAX} objects` : addObjectText(k, l), "aria-label": addObjectText(k, l) }, icon(ic), h("span", { text: l }))))
+      : e.layer === "sensor" ? null
+      : h("div", { class: "segs small", role: "radiogroup", "aria-label": "Drawing tool" },
+        ...tools.map(([k, l, ic, t]) => h("button", { class: `seg${e.tool === k ? " active" : ""}`, role: "radio", "aria-checked": String(e.tool === k), title: t, dataset: { tool: k } }, icon(ic), l)));
+    top.push(h("div", { class: "row draw" }, lead,
+      h("div", { class: "row-end" },
+        btn({ class: "btn icon", dataset: { act: "undo" }, disabled: !e.undo.length || e.saving, "aria-label": "Undo", title: "Undo (Ctrl+Z)" }, icon("mdi:undo")),
+        btn({ class: "btn icon", dataset: { act: "redo" }, disabled: !e.redo.length || e.saving, "aria-label": "Redo", title: "Redo (Ctrl+Shift+Z)" }, icon("mdi:redo")),
+        h("button", { class: "btn primary small", dataset: { act: "save" }, disabled: !canSave || !ch.count || e.saving }, e.saving ? "Saving…" : ch.count ? `Save ${ch.count}` : "Save"))));
+
+    if (e.layer === "zones") {
+      const spare = e.zones.filter((z) => z.slot && !this._slotInUse(z)).length;
+      const full = !spare && zones.length >= MAX_ZONES;
+      children.push(h("div", { class: "zone-picker" },
+        ...zones.map((z, i) => (z.unused ? null : h("button", { class: `zone-pick${z.draft ? " draft" : ""}${e.zone === i ? " active" : ""}${z.occupied || z.people ? " occupied" : ""}`, style: { "--zc": z.color }, dataset: { zone: String(i) } },
+          h("span", { class: "zone-dot" }), h("span", { class: "zone-name", text: z.label }),
+          h("small", {}, z.draft || e.zones[i]?.adding ? `new, ${countCells(z.cells)} cells` : `${countCells(z.cells)} cells`, h("span", { class: "zone-live", text: z.draft ? "" : liveText(z) }))))).filter(Boolean),
+        h("button", { class: "zone-pick add", dataset: { act: "add-zone" }, disabled: full,
+          title: full ? `The radar takes at most ${MAX_ZONES} zones`
+            : spare ? `Draw and name a new zone: ${spare} spare zone${spare > 1 ? "s" : ""} left on the sensor`
+            : "No spare zone left on the sensor (zone_slots): a new zone is drawn here and added in YAML" },
+          icon("mdi:plus"), "Add zone", h("small", { text: full ? "" : spare ? `${spare} left` : "YAML" }))));
+      const ez = this._editZone();
+      const isDraft = e.zone >= e.zones.length;
+      if (ez && (ez.canRename || isDraft)) {
+        const input = h("input", { type: "text", maxlength: 31, placeholder: isDraft || ez.adding ? "Name, e.g. Standing Desk" : ez.yamlLabel || "Zone name", "aria-label": "Zone name", spellcheck: "false" });
+        input.value = ez.label;
+        // Typing updates the Save button only; the map catches up on change,
+        // so the field keeps focus. One undo step per edit of the name.
+        let recorded = false;
+        input.addEventListener("focus", () => (recorded = false));
+        input.addEventListener("input", () => {
+          if (!recorded) {
+            this._record();
+            recorded = true;
+          }
+          ez.label = input.value;
+          this._stashSoon();
+          this._refreshSaveButton();
+        });
+        // In place, not a rebuild: change fires as the field loses focus, so
+        // rebuilding would replace the button being clicked and lose the click.
+        input.addEventListener("change", () => {
+          e.rev++;
+          this._renderStatic();
+          const z = this._zoneModels(true)[e.zone];
+          const name = this._els.editor.querySelector(`.zone-pick[data-zone="${e.zone}"] .zone-name`);
+          if (z && name) name.textContent = z.label;
+          this._refreshSaveButton();
+        });
+        children.push(h("div", { class: "row zone-name-row" }, h("span", { class: "row-label", text: "Name" }), input));
+      }
+      // The zone type: as in the Aqara app, picking one sets Aqara's
+      // recommended sensitivity (changeable after).
+      if (ez && (isDraft ? (this._mapConfig.zones || []).some((z) => "type" in z) : ez.canType)) {
+        const sel = h("select", { class: "sel", dataset: { ztype: "1" }, "aria-label": "Zone type" },
+          h("option", { value: "", text: "None" }),
+          ...ZONE_TYPE_GROUPS.map(([g, ts]) => h("optgroup", { label: g }, ...ts.map(([k, name]) => h("option", { value: k, text: name })))));
+        sel.value = ez.type || "";
+        children.push(h("div", { class: "row" }, h("span", { class: "row-label", text: "Type" }), sel));
+        const t = ZONE_TYPES[ez.type];
+        if (t) children.push(h("div", { class: "hint small", text: `Aqara recommends ${SENS_NAMES[t.sens]} sensitivity for ${t.name.toLowerCase()}.${ez.type === "bed" ? " The radar also keeps a person in a Bed zone longer." : ""} A higher zone sensitivity keeps people who sit still tracked for longer.` }));
+      }
+      if (ez) {
+        const sens = ez.sensitivity || 2;
+        children.push(h("div", { class: "row" }, h("span", { class: "row-label", text: "Sensitivity" }),
+          h("div", { class: "segs small" }, ...[[1, "Low"], [2, "Medium"], [3, "High"]].map(([v, l]) =>
+            h("button", { class: `seg${sens === v ? " active" : ""}`, dataset: { sens: String(v) } }, l)))));
+      }
+      if (ez && !isDraft && e.objects) {
+        const cur = ez.color || 0;
+        children.push(h("div", { class: "row" }, h("span", { class: "row-label", text: "Colour" }),
+          h("div", { class: "swatches", role: "radiogroup", "aria-label": "Zone colour" },
+            h("button", { class: `swatch-pick auto${cur === 0 ? " active" : ""}`, role: "radio", "aria-checked": String(cur === 0), title: "Automatic", dataset: { color: "0" } }, "Auto"),
+            ...ZONE_COLORS.map((c, k) => h("button", { class: `swatch-pick${cur === k + 1 ? " active" : ""}`, role: "radio", "aria-checked": String(cur === k + 1), "aria-label": `Colour: ${ZONE_COLOR_NAMES[k]}`, title: ZONE_COLOR_NAMES[k], style: { "--sc": c }, dataset: { color: String(k + 1) } })))));
+      }
+      if (ez && ez.adding) {
+        children.push(h("div", { class: "note" },
+          h("div", {}, h("b", { text: "New zone. " }), "Name it and paint its area, then press ", h("b", { text: "Save" }),
+            ". It is stored on the sensor, and its presence, motion and people-count entities are added to Home Assistant under that name."),
+          h("div", { class: "row" }, btn({ dataset: { act: "cancel-add" } }, icon("mdi:close"), "Don't add this zone"))));
+      } else if (ez && !isDraft && ez.slot) {
+        children.push(h("div", { class: "row" }, btn({ dataset: { act: "delete-zone" }, title: "Remove this zone from the sensor; its entities are disabled in Home Assistant" },
+          icon("mdi:delete-outline"), "Delete zone")));
+      }
+      if (isDraft && ez) {
+        children.push(h("div", { class: "note" },
+          h("div", {}, h("b", { text: "New zone. " }),
+            "This sensor has no spare zone left (zone_slots in its YAML), so this one can't be saved from here. Paint and name it, then press ",
+            h("b", { text: "YAML" }), " and add the result to the device's YAML under ", h("code", { text: "zones:" }),
+            ", after the existing zones. Install, and it appears here with its own entities."),
+          h("div", { class: "row" }, btn({ dataset: { act: "remove-zone" } }, icon("mdi:delete-outline"), "Remove this new zone"))));
+      }
+    }
+
+    const calib = {
+      edge: ["calibrate_edge", "One person walks to the far wall and along both side walls while it runs (about 30 s)."],
+      interference: ["calibrate_interference", "Leave the room empty while it runs (about 10 s)."],
+    }[e.layer];
+    const calibEnt = calib && this._resolve().roles[calib[0]];
+    if (e.layer !== "sensor" && e.layer !== "objects") children.push(h("div", { class: "row tools" },
+      btn({ dataset: { act: "clear" } }, icon("mdi:eraser"), "Clear"),
+      btn({ dataset: { act: "yaml" }, title: "Show this grid as YAML" }, icon("mdi:code-braces"), "YAML"),
+      calib && this._state(calibEnt) ? btn({ dataset: { act: "calibrate" }, title: calib[1] }, icon("mdi:auto-fix"), "Auto-detect") : null));
+    if (calib && this._state(calibEnt)) children.push(h("div", { class: "hint small", text: `Auto-detect: ${calib[1]} Its progress shows above the map, and the result is saved on the sensor.` }));
+
+    if (e.yaml !== null) {
+      const ta = h("textarea", { class: "yaml", readonly: true, rows: e.yaml.split("\n").length > 16 ? 24 : 16, "aria-label": "YAML" });
+      ta.value = e.yaml;
+      children.push(ta);
+    }
+    if (e.error) children.push(h("div", { class: "error", text: e.error }));
+    if (e.conflict) {
+      children.push(h("div", { class: "note warn-note" },
+        h("div", {}, h("b", { text: "Changed on the sensor. " }),
+          `${(([f, ...r]) => f.toUpperCase() + r.join(""))(e.conflict.names.join(", "))} changed since you opened the editor (Auto-detect, another dashboard or a new install). Saving now replaces that with yours.`),
+        h("div", { class: "row" },
+          h("button", { class: "btn danger", dataset: { act: "save-anyway" } }, "Save anyway"),
+          btn({ dataset: { act: "use-sensor" } }, icon("mdi:refresh"), "Use the sensor's map"))));
+    }
+    if (!canSave)
+      children.push(h("div", { class: "warn" }, "To save from here, add the ", h("code", { text: "set_map_config" }),
+        " action to the device YAML (see docs/dashboard.md in the esphome_fp2_ng repo). Until then, use YAML to copy the grid into your config."));
+
+    const footer = [];
+    if (e.confirmDiscard) {
+      footer.push(h("span", { class: "row-label", text: `Discard ${ch.count} unsaved change${ch.count > 1 ? "s" : ""}?` }), h("span", { class: "spacer" }),
+        h("button", { class: "btn danger", dataset: { act: "discard-yes" } }, "Discard"), btn({ dataset: { act: "discard-no" } }, "Keep editing"));
+      children.push(h("div", { class: "row footer" }, ...footer));
+      el.replaceChildren(...children);
+      this._els.editbar.replaceChildren(...top);
+      return;
+    }
+    if (e.confirmReset) {
+      footer.push(h("button", { class: "btn danger", dataset: { act: "reset-yes" } }, e.mount ? "Reset the map and mount to YAML" : "Reset every grid to YAML"), btn({ dataset: { act: "reset-no" } }, "Keep"));
+    } else {
+      footer.push(h("button", { class: "btn subtle", dataset: { act: "reset" }, disabled: !canSave, title: e.mount ? "Forget the map and mount saved on the sensor and use the YAML ones" : "Forget the map saved on the sensor and use the grids from the YAML" }, "Reset to YAML"));
+    }
+    if (!e.guide) footer.push(h("button", { class: "btn subtle", dataset: { act: "start-guide" }, title: "Step through the setup: name, mount, room, entrances, furniture, zones" }, "Guided setup"));
+    footer.push(h("span", { class: "spacer" }));
+    footer.push(btn({ dataset: { act: "cancel" } }, "Cancel"));
+    const saveLabel = e.saving ? "Saving…" : ch.count ? `Save ${ch.count} change${ch.count > 1 ? "s" : ""}` : "Save";
+    footer.push(h("button", { class: "btn primary", dataset: { act: "save" }, disabled: !canSave || !ch.count || e.saving }, saveLabel));
+    children.push(h("div", { class: "row footer" }, ...footer));
+
+    el.replaceChildren(...children);
+    this._els.editbar.replaceChildren(...top);
+  }
+
+  _refreshSaveButton() {
+    if (!this._edit) return;
+    const ch = this._changes();
+    const disabled = !this._hasService("set_map_config") || !ch.count || this._edit.saving;
+    for (const [root, long] of [[this._els.editor, true], [this._els.editbar, false]]) {
+      const btn = root.querySelector('[data-act="save"]');
+      if (!btn) continue;
+      btn.disabled = disabled;
+      btn.textContent = ch.count ? (long ? `Save ${ch.count} change${ch.count > 1 ? "s" : ""}` : `Save ${ch.count}`) : "Save";
+    }
+  }
+
+  _onEditorClick(ev) {
+    const e = this._edit;
+    if (!e) return;
+    const b = ev.target.closest("button");
+    if (!b || b.disabled) return;
+    if (!["discard-yes", "discard-no"].includes(b.dataset.act)) e.confirmDiscard = false;
+    if (b.dataset.tab) {
+      e.layer = b.dataset.tab;
+      e.yaml = null;
+      if (e.layer !== "zones") this._layers[e.layer] = true;
+    } else if (b.dataset.zone !== undefined) {
+      e.zone = Number(b.dataset.zone);
+      e.yaml = null;
+    } else if (b.dataset.mount) {
+      if (b.dataset.mount !== e.mount) {
+        this._record();
+        this._setMount(b.dataset.mount);
+      }
+    } else if (b.dataset.addObject) {
+      if (e.objects && e.objects.length < OBJECTS_MAX) {
+        this._record();
+        const [type, , , w, hh] = objectType(b.dataset.addObject);
+        // In the middle of what is shown, in the radar's quarter metres.
+        const off = this._off;
+        const x = Math.max(0, Math.round((GRID / 2 + off) * 2 - w / 2)), y = Math.max(0, Math.round(GRID - hh / 2));
+        e.objects.push({ type, x, y, w, h: hh, rot: 0, label: "" });
+        e.objSel = e.objects.length - 1;
+      }
+    } else if (b.dataset.obj !== undefined) {
+      e.objSel = Number(b.dataset.obj);
+    } else if (b.dataset.color !== undefined) {
+      const ez = this._editZone();
+      const v = Number(b.dataset.color);
+      if (ez && (ez.color || 0) !== v) {
+        this._record();
+        ez.color = v;
+      }
+    } else if (b.dataset.setting) {
+      const v = Number(b.dataset.value);
+      if (e.settings && e.settings[b.dataset.setting] !== v) {
+        this._record();
+        e.settings[b.dataset.setting] = v;
+      }
+    } else if (b.dataset.mirror) {
+      const v = b.dataset.mirror === "true";
+      if (v !== e.lr) {
+        this._record();
+        e.lr = v;
+      }
+    } else if (b.dataset.tool) {
+      e.tool = b.dataset.tool;
+    } else if (b.dataset.sens) {
+      const ez = this._editZone();
+      const v = Number(b.dataset.sens);
+      if (ez && ez.sensitivity !== v) {
+        this._record();
+        ez.sensitivity = v;
+      }
+    } else {
+      const changes = ["add-zone", "cancel-add", "delete-zone", "remove-zone", "clear"];
+      if (changes.includes(b.dataset.act)) this._record();
+      switch (b.dataset.act) {
+        case "undo":
+        case "redo":
+          this._undo(b.dataset.act === "redo");
+          return;
+        case "start-guide":
+          this._guideTo(0);
+          return;
+        case "guide-next":
+          if (GUIDE[e.guide.step].key === "name") this._guideApplyName(e);
+          this._guideTo(Math.min(GUIDE.length - 1, e.guide.step + 1));
+          return;
+        case "guide-back":
+          this._guideTo(Math.max(0, e.guide.step - 1));
+          return;
+        case "guide-exit":
+          e.guide = null;
+          break;
+        case "guide-finish":
+          e.guide = null;
+          if (this._changes().count) {
+            this._save(false);
+            return;
+          }
+          this._cancelEdit();
+          return;
+        case "export":
+          this._exportMap();
+          return;
+        case "import":
+          this._els.importFile.click();
+          return;
+        case "obj-rotate": {
+          const o = e.objects?.[e.objSel];
+          if (!o) break;
+          this._record();
+          // A quarter turn about its centre: width and height swap.
+          const nx = o.x + Math.round((o.w - o.h) / 2), ny = o.y + Math.round((o.h - o.w) / 2);
+          Object.assign(o, { x: Math.max(0, nx), y: Math.max(0, ny), w: o.h, h: o.w, rot: ((o.rot || 0) + 1) % 4 });
+          break;
+        }
+        case "obj-delete":
+          if (!e.objects?.[e.objSel]) break;
+          this._record();
+          e.objects.splice(e.objSel, 1);
+          e.objSel = -1;
+          break;
+        case "obj-exit":
+        case "obj-interference": {
+          const o = e.objects?.[e.objSel];
+          if (!o) break;
+          this._record();
+          const k = b.dataset.act === "obj-exit" ? "exit" : "interference";
+          const add = this._objCells(o);
+          e.layers[k].forEach((row, y) => row.forEach((v, x) => (row[x] = v || add[y][x])));
+          e.layer = k;
+          this._layers[k] = true;
+          this._toast(`${countCells(add)} cells marked as ${k === "exit" ? "an entrance" : "interference"}`);
+          break;
+        }
+        case "obj-zone": {
+          const o = e.objects?.[e.objSel];
+          if (!o) break;
+          this._record();
+          const cells = this._objCells(o);
+          const label = o.label || objectType(o.type)[1];
+          const free = e.zones.findIndex((z) => z.slot && !this._slotInUse(z));
+          if (free >= 0) {
+            const ez = e.zones[free];
+            ez.beforeAdd = { label: ez.label, cells: cloneCells(ez.cells) };
+            Object.assign(ez, { adding: true, label, cells });
+            e.zone = free;
+          } else {
+            e.drafts.push({ cells, sensitivity: 2, label });
+            e.zone = e.zones.length + e.drafts.length - 1;
+          }
+          e.layer = "zones";
+          break;
+        }
+        case "discard-yes":
+          this._cancelEdit();
+          return;
+        case "discard-no":
+          e.confirmDiscard = false;
+          break;
+        case "restore-yes":
+          this._record();
+          this._restoreSnapshot(e.restore.snap);
+          e.restore = null;
+          break;
+        case "restore-no":
+          e.restore = null;
+          this._clearStash();
+          break;
+        case "save-anyway":
+          e.forceSave = true;
+          this._save(false);
+          return;
+        case "use-sensor": {
+          // Drop this edit and start again from the sensor's map.
+          const map = e.conflict.map;
+          this._cancelEdit();
+          this._mapConfig = map;
+          this._resolved = null;
+          this._startEdit();
+          return;
+        }
+        case "add-zone": {
+          // A spare zone if there is one; otherwise a YAML draft.
+          const free = e.zones.findIndex((z) => z.slot && !this._slotInUse(z));
+          if (free >= 0) {
+            const ez = e.zones[free];
+            // Kept for "Don't add this zone": the slot as it was just before,
+            // which may be a zone deleted earlier in this edit.
+            ez.beforeAdd = { label: ez.label, cells: cloneCells(ez.cells), type: ez.type || "", sensitivity: ez.sensitivity };
+            Object.assign(ez, { adding: true, label: "", cells: emptyCells(), type: "" });
+            e.zone = free;
+          } else {
+            e.drafts.push({ cells: emptyCells(), sensitivity: 2, label: "" });
+            e.zone = e.zones.length + e.drafts.length - 1;
+          }
+          e.layer = "zones";
+          e.yaml = null;
+          e.error = null;
+          break;
+        }
+        case "cancel-add":
+        case "delete-zone": {
+          const ez = this._editZone();
+          if (!ez || !ez.slot) break;
+          // Empty and unnamed: the slot is free again. A cancelled add goes back
+          // to how the slot was just before it; a deletion is saved with Save.
+          if (b.dataset.act === "cancel-add") {
+            const o = e.orig.zones[e.zone];
+            const prev = ez.beforeAdd || { label: o.label, cells: o.cells, type: o.type, sensitivity: o.sensitivity };
+            Object.assign(ez, { adding: false, label: prev.label, cells: cloneCells(prev.cells), type: prev.type || "", sensitivity: prev.sensitivity || ez.sensitivity });
+          } else Object.assign(ez, { adding: false, label: "", cells: emptyCells(), type: "" });
+          delete ez.beforeAdd;
+          e.zone = this._fallbackZone(e);
+          e.yaml = null;
+          break;
+        }
+        case "remove-zone":
+          if (e.zone >= e.zones.length) {
+            e.drafts.splice(e.zone - e.zones.length, 1);
+            // The next new zone if there is one, else a zone in use.
+            e.zone = e.zone < e.zones.length + e.drafts.length ? e.zone : this._fallbackZone(e);
+            e.yaml = null;
+          }
+          break;
+        case "clear":
+          this._activeCells()?.forEach((row) => row.fill(false));
+          break;
+        case "yaml": {
+          const cells = this._activeCells();
+          if (!cells) break;
+          const draft = e.layer === "zones" && e.zone >= e.zones.length ? this._editZone() : null;
+          if (draft) {
+            e.yaml = zoneYaml(draft.label, draft.cells, draft.sensitivity, draft.type);
+          } else {
+            const name = e.layer === "zones" ? "grid" : LAYERS[e.layer].yaml;
+            e.yaml = `${name}: |-\n${cellsToYaml(cells).replace(/^/gm, "  ")}`;
+          }
+          if (navigator.clipboard && window.isSecureContext)
+            navigator.clipboard.writeText(e.yaml).then(() => this._toast(draft ? "Copied the new zone's YAML" : "Copied the grid YAML"), () => {});
+          break;
+        }
+        case "calibrate":
+          this._startCalibration(e.layer === "edge" ? "edge" : "interference", true);
+          break;
+        case "reset":
+          e.confirmReset = true;
+          break;
+        case "reset-no":
+          e.confirmReset = false;
+          break;
+        case "reset-yes":
+          this._save(true);
+          return;
+        case "cancel":
+          this._requestCancel();
+          return;
+        case "save":
+          this._save(false);
+          return;
+        default:
+          return;
+      }
+    }
+    e.rev++;
+    this._renderStatic();
+    this._renderEditor();
+  }
+
+  // Brush paints or erases cell by cell, Box fills the rectangle dragged out,
+  // Move drags the whole zone or layer. Each drag is one undo step.
+  // The card's tooltip (see setTip): hover or keyboard focus shows an
+  // element's data-tip, and so does pressing and holding on a touch screen,
+  // which then doesn't count as a tap. One element, outside ha-card so its
+  // overflow doesn't clip it, positioned against the viewport.
+  _bindTips(root) {
+    const tip = h("div", { class: "fp2-tip", role: "tooltip", hidden: true });
+    root.append(tip);
+    this._els.tip = tip;
+    if (this._tipsBound) return;  // the listeners are on the shadow root, which outlives a rebuild
+    this._tipsBound = true;
+    let cur = null, timer = 0, held = false, start = null, lastHide = 0;
+    const tipOf = (ev) => ev.target?.closest?.("[data-tip]") || null;
+    const hide = () => {
+      clearTimeout(timer);
+      timer = 0;
+      if (cur) lastHide = Date.now();
+      cur = null;
+      if (this._els.tip) this._els.tip.hidden = true;
+    };
+    const show = (el) => {
+      const t = this._els.tip;
+      if (!t || !el.isConnected || !el.dataset.tip) return hide();
+      cur = el;
+      t.textContent = el.dataset.tip;
+      t.hidden = false;
+      // Measured from where (0, 0) lands, so a transformed dashboard
+      // ancestor doesn't throw it off.
+      t.style.left = "0px";
+      t.style.top = "0px";
+      const o = t.getBoundingClientRect(), r = el.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth, vh = window.innerHeight;
+      const x = Math.max(4, Math.min(vw - o.width - 4, r.left + r.width / 2 - o.width / 2));
+      let y = r.bottom + 6;
+      if (y + o.height > vh - 4) y = Math.max(4, r.top - o.height - 6);
+      t.style.left = `${Math.round(x - o.left)}px`;
+      t.style.top = `${Math.round(y - o.top)}px`;
+    };
+    const later = (el, ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => show(el), ms);
+    };
+    root.addEventListener("pointerover", (ev) => {
+      if (ev.pointerType === "touch") return;
+      const el = tipOf(ev);
+      if (el === cur) return;
+      if (!el) return hide();
+      // Straight away when moving from one icon to the next.
+      later(el, cur || Date.now() - lastHide < 600 ? 0 : 350);
+    });
+    root.addEventListener("pointerout", (ev) => {
+      if (ev.pointerType === "touch") return;
+      const el = tipOf(ev);
+      if (el && !el.contains(ev.relatedTarget)) hide();
+    });
+    root.addEventListener("focusin", (ev) => {
+      const el = tipOf(ev);
+      if (el && el.matches(":focus-visible")) show(el);
+    });
+    root.addEventListener("focusout", hide);
+    root.addEventListener("pointerdown", (ev) => {
+      held = false;
+      if (ev.pointerType !== "touch") return hide();
+      const el = tipOf(ev);
+      hide();
+      if (!el) return;
+      start = [ev.clientX, ev.clientY];
+      timer = setTimeout(() => {
+        held = true;
+        show(el);
+      }, 450);
+    });
+    root.addEventListener("pointermove", (ev) => {
+      if (ev.pointerType === "touch" && start && !held && Math.hypot(ev.clientX - start[0], ev.clientY - start[1]) > 10) hide();
+    });
+    const release = (ev) => {
+      if (ev.pointerType !== "touch") return;
+      start = null;
+      if (held) setTimeout(hide, 1500);
+      else hide();
+    };
+    root.addEventListener("pointerup", release);
+    root.addEventListener("pointercancel", release);
+    // A press and hold that showed a tooltip isn't a tap.
+    root.addEventListener("click", (ev) => {
+      if (held) {
+        held = false;
+        ev.preventDefault();
+        ev.stopPropagation();
+      } else hide();
+    }, true);
+    root.addEventListener("contextmenu", (ev) => {
+      if (tipOf(ev)) ev.preventDefault();
+    });
+    root.addEventListener("wheel", hide, { passive: true });
+    this._hideTip = hide;
+  }
+
+  _bindPainting() {
+    const svg = this._els.svg;
+    // The cell under the pointer: null off the grid, or (clamp) the nearest.
+    const cellAt = (ev, clamp) => {
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return null;
+      const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(ctm.inverse());
+      let x = Math.floor(p.x), y = Math.floor(p.y);
+      if (clamp) {
+        x = Math.max(0, Math.min(GRID - 1, x));
+        y = Math.max(0, Math.min(GRID - 1, y));
+      }
+      return x >= 0 && y >= 0 && x < GRID && y < GRID ? [x, y] : null;
+    };
+    const changed = () => {
+      this._edit.rev++;
+      this._renderStatic();
+      this._renderEditor();
+    };
+    const step = (ev) => {
+      const pt = this._paint;
+      const cells = this._edit && this._activeCells();
+      if (!pt || !cells) return;
+      if (pt.tool === "brush") {
+        const c = cellAt(ev);
+        if (!c || cells[c[1]][c[0]] === pt.value) return;
+        cells[c[1]][c[0]] = pt.value;
+        changed();
+        return;
+      }
+      const c = cellAt(ev, true);
+      const next = pt.tool === "box" ? rectCells(pt.base, pt.start, c, pt.value)
+        : pt.tool === "room" ? rectCells(emptyCells().map((r) => r.fill(true)), pt.start, c, false)
+        : shiftCells(pt.base, c[0] - pt.start[0], c[1] - pt.start[1]);
+      if (sameCells(cells, next)) return;
+      copyCellsInto(cells, next);
+      changed();
+    };
+    // Live map: a click on a zone opens its entity's details in Home
+    // Assistant, as its row in the zone list does. People keep their own
+    // details (they sit above the map); the heat map keeps its square info.
+    svg.addEventListener("click", (ev) => {
+      if (this._edit || this._view !== "live") return;
+      const c = cellAt(ev);
+      if (!c) return;
+      const zone = this._zoneModels().find((z) => !z.unused && z.cells?.[c[1]]?.[c[0]]);
+      const ent = zone && (zone.entities.presence || zone.entities.people);
+      if (ent) this._moreInfo(ent);
+    });
+
+    // The pointer in grid cells (not rounded), for moving objects.
+    const ptAt = (ev) => {
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return null;
+      const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(ctm.inverse());
+      return [p.x, p.y];
+    };
+    const objStep = (ev) => {
+      const pt = this._paint, e = this._edit;
+      const p = ptAt(ev);
+      if (!pt || !p || !e) return;
+      // Quarter metres: two per cell.
+      const dx = Math.round((p[0] - pt.start[0]) * 2), dy = Math.round((p[1] - pt.start[1]) * 2);
+      const o = e.objects[pt.idx], b = pt.orig, minX = this._off * 2, maxX = (this._off + GRID) * 2, maxY = GRID * 2;
+      const next = pt.tool === "obj-resize"
+        ? { w: Math.max(1, Math.min(maxX - b.x, b.w + dx)), h: Math.max(1, Math.min(maxY - b.y, b.h + dy)) }
+        : { x: Math.max(minX, Math.min(maxX - b.w, b.x + dx)), y: Math.max(0, Math.min(maxY - b.h, b.y + dy)) };
+      if (Object.keys(next).every((k) => o[k] === next[k])) return;
+      Object.assign(o, next);
+      changed();
+    };
+    svg.addEventListener("pointerdown", (ev) => {
+      const e = this._edit;
+      if (!e || e.saving) return;
+      if (e.layer === "objects" && e.objects) {
+        const p = ptAt(ev);
+        if (!p) return;
+        ev.preventDefault();
+        const sel = e.objects[e.objSel];
+        const box = sel && this._objBox(sel);
+        let idx = -1, tool = "obj-move";
+        if (box && Math.abs(p[0] - (box.x + box.w)) < 0.35 && Math.abs(p[1] - (box.y + box.h)) < 0.35) {
+          idx = e.objSel;
+          tool = "obj-resize";
+        } else {
+          for (let i = e.objects.length - 1; i >= 0; i--) {
+            const bb = this._objBox(e.objects[i]);
+            if (p[0] >= bb.x && p[0] <= bb.x + bb.w && p[1] >= bb.y && p[1] <= bb.y + bb.h) {
+              idx = i;
+              break;
+            }
+          }
+        }
+        if (idx < 0) {
+          if (e.objSel !== -1) {
+            e.objSel = -1;
+            changed();
+          }
+          return;
+        }
+        const redo = e.redo.slice();
+        this._record();
+        e.objSel = idx;
+        this._paint = { tool, idx, start: p, orig: { ...e.objects[idx] }, redo, base: null };
+        if (svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+        changed();
+        return;
+      }
+      const c = cellAt(ev);
+      const cells = this._activeCells();
+      if (!c || !cells) return;
+      ev.preventDefault();
+      const redo = e.redo.slice();
+      this._record();
+      // The cell a stroke starts on decides, as before: on a painted cell it
+      // erases, on an empty one it paints. Shift does the opposite.
+      this._paint = { tool: e.tool, value: !cells[c[1]][c[0]] !== ev.shiftKey, start: c, base: cloneCells(cells), redo };
+      if (svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+      step(ev);
+    });
+    svg.addEventListener("pointermove", (ev) => {
+      if (!this._paint) return;
+      if (this._paint.tool === "obj-move" || this._paint.tool === "obj-resize") objStep(ev);
+      else step(ev);
+    });
+    const end = () => {
+      const pt = this._paint, e = this._edit;
+      this._paint = null;
+      if (!pt || !e) return;
+      if (pt.tool === "obj-move" || pt.tool === "obj-resize") {
+        const o = e.objects[pt.idx];
+        if (o && ["x", "y", "w", "h"].some((k) => o[k] !== pt.orig[k])) {
+          this._stashSoon();
+          return;
+        }
+        e.undo.pop();
+        e.redo.splice(0, e.redo.length, ...pt.redo);
+        this._renderEditor();
+        return;
+      }
+      const cells = this._activeCells();
+      if (cells && !sameCells(pt.base, cells)) {
+        this._stashSoon();
+        return;
+      }
+      // Nothing changed: no undo step after all.
+      e.undo.pop();
+      e.redo.splice(0, e.redo.length, ...pt.redo);
+      this._renderEditor();
+    };
+    svg.addEventListener("pointerup", end);
+    svg.addEventListener("pointercancel", end);
+
+    // Keyboard: arrows move a cursor cell, Space or Enter paints or erases
+    // there (Box: once at each corner), Shift+arrows paint as they go. On
+    // Objects: arrows move the selected object, Shift+arrows resize it,
+    // R rotates it, Delete removes it. Each key is one undo step.
+    // Focus changes don't re-render: a blur from clicking the object toolbar
+    // would replace its button between press and release. CSS hides the
+    // cursor while the map isn't focused.
+    svg.addEventListener("keydown", (ev) => {
+      const e = this._edit;
+      if (!e || e.saving || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+      const d = dirs[ev.key];
+      if (e.layer === "objects") {
+        const o = e.objects?.[e.objSel];
+        if (!o) return;
+        if (d) {
+          this._record();
+          const minX = this._off * 2, maxX = (this._off + GRID) * 2, maxY = GRID * 2;
+          if (ev.shiftKey) Object.assign(o, { w: Math.max(1, Math.min(maxX - o.x, o.w + d[0])), h: Math.max(1, Math.min(maxY - o.y, o.h + d[1])) });
+          else Object.assign(o, { x: Math.max(minX, Math.min(maxX - o.w, o.x + d[0])), y: Math.max(0, Math.min(maxY - o.h, o.y + d[1])) });
+        } else if (ev.key === "Delete" || ev.key === "Backspace") {
+          this._record();
+          e.objects.splice(e.objSel, 1);
+          e.objSel = -1;
+        } else if (ev.key === "r" || ev.key === "R") {
+          (this._els.editor.querySelector('[data-act="obj-rotate"]') || this._els.overlay.querySelector('[data-act="obj-rotate"]'))?.click();
+          ev.preventDefault();
+          return;
+        } else return;
+        ev.preventDefault();
+        changed();
+        return;
+      }
+      const cells = this._activeCells();
+      if (!cells) return;
+      e.cursor ||= [Math.floor(GRID / 2), Math.floor(GRID / 2)];
+      const here = () => cells[e.cursor[1]][e.cursor[0]];
+      if (d) {
+        if (e.tool === "move") {
+          this._record();
+          copyCellsInto(cells, shiftCells(cloneCells(cells), d[0], d[1]));
+        } else {
+          e.cursor = [Math.max(0, Math.min(GRID - 1, e.cursor[0] + d[0])), Math.max(0, Math.min(GRID - 1, e.cursor[1] + d[1]))];
+          if (ev.shiftKey && e.tool === "brush") {
+            this._record();
+            cells[e.cursor[1]][e.cursor[0]] = e.kbdValue ?? true;
+          }
+        }
+      } else if (ev.key === " " || ev.key === "Enter") {
+        if (e.tool === "box" || e.tool === "room") {
+          if (!e.kbdStart) {
+            e.kbdStart = e.cursor.slice();
+            e.kbdValue = !here();
+          } else {
+            this._record();
+            const next = e.tool === "room" ? rectCells(emptyCells().map((r) => r.fill(true)), e.kbdStart, e.cursor, false) : rectCells(cells, e.kbdStart, e.cursor, e.kbdValue);
+            copyCellsInto(cells, next);
+            e.kbdStart = null;
+          }
+        } else if (e.tool === "brush") {
+          this._record();
+          e.kbdValue = !here();
+          cells[e.cursor[1]][e.cursor[0]] = e.kbdValue;
+        }
+      } else if (ev.key === "Escape" && e.kbdStart) {
+        e.kbdStart = null;
+      } else return;
+      ev.preventDefault();
+      changed();
+    });
+  }
+
+  // What the saved edit means for each zone's Home Assistant entities: a spare
+  // zone taken (name, enable, entity IDs after the name), freed (names back,
+  // disabled), or any zone renamed (names only: entity IDs stay, so
+  // automations keep working).
+  _zoneNaming(e) {
+    const out = [];
+    for (const i of this._changes().zones) {
+      const ez = e.zones[i], oz = e.orig.zones[i];
+      const base = { yamlLabel: ez.yamlLabel, names: ez.names };
+      const inUse = !ez.slot || this._slotInUse(ez);
+      if (ez.slot && !oz.inUse && inUse) out.push({ ...base, label: ez.label.trim(), enabled: true, renameIds: true });
+      else if (ez.slot && oz.inUse && !inUse) out.push({ ...base, label: null, enabled: false });
+      else if (inUse && ez.label.trim() !== oz.label) out.push({ ...base, label: ez.label.trim() || null });
+    }
+    return out.filter((n) => n.names.length);
+  }
+
+  // Reset to YAML empties the spare zones and drops names set in the card:
+  // their entities follow (spare zones' disabled, every name back to YAML).
+  _zoneNamingForReset(e) {
+    return e.zones
+      .map((ez, i) => {
+        const oz = e.orig.zones[i], base = { yamlLabel: ez.yamlLabel, names: ez.names };
+        if (ez.slot && oz.inUse) return { ...base, label: null, enabled: false };
+        if (!ez.slot && oz.label && oz.label !== ez.yamlLabel) return { ...base, label: null };
+        return null;
+      })
+      .filter((n) => n && n.names.length);
+  }
+
+  async _nameZones(deviceId, naming) {
+    if (!deviceId || !this._hass.callWS) return;
+    let failed = null;
+    for (const n of naming) {
+      try {
+        await this._hass.callWS({
+          type: "aqara_fp2/name_zone", device_id: deviceId, yaml_label: n.yamlLabel, names: n.names, label: n.label,
+          ...(n.enabled === undefined ? {} : { enabled: n.enabled }), rename_entity_ids: !!n.renameIds,
+        });
+      } catch (err) {
+        failed = err;
+      }
+    }
+    this._lookupZoneEntities(deviceId, true);
+    if (failed?.code === "unknown_command")
+      this._toast("Saved on the sensor. To name and enable the zone's entities automatically, install the Aqara FP2 integration; or do it in Home Assistant.");
+    else if (failed?.code === "unauthorized") this._toast("Saved on the sensor. Naming its entities in Home Assistant needs an administrator.");
+    else if (failed) this._toast(`Saved on the sensor, but its entities weren't renamed: ${failed.message || failed}`);
+    else if (naming.some((n) => n.enabled === true)) this._toast("Zone added. Its entities appear in Home Assistant within a minute.");
+    else if (naming.some((n) => n.enabled === false)) this._toast("Zone deleted. Its entities are disabled in Home Assistant.");
+  }
+
+  async _save(reset) {
+    const e = this._edit;
+    const r = this._resolve();
+    const off = this._off;
+    let payload;
+    if (reset) {
+      payload = { reset: true };
+    } else {
+      const ch = this._changes();
+      payload = {};
+      if (ch.mount) {
+        if (e.mount !== e.orig.mount) payload.mounting_position = e.mount;
+        if (e.lr !== e.orig.lr) payload.left_right_reverse = e.lr;
+      }
+      if (ch.settings.length) payload.settings = Object.fromEntries(ch.settings.map((k) => [k, e.settings[k]]));
+      if (ch.objects) payload.objects = e.objects;
+      for (const k of ch.layers) payload[LAYERS[k].key] = cellsToHex(e.layers[k], off, this._mapConfig[LAYERS[k].key]);
+      // Only what changed, so a rename doesn't resend the radar's zone map.
+      if (ch.zones.length)
+        payload.zones = ch.zones.map((i) => {
+          const ez = e.zones[i], oz = e.orig.zones[i];
+          const out = { index: this._mapConfig.zones[i].index ?? i };
+          if (!sameCells(ez.cells, oz.cells)) out.grid = cellsToHex(ez.cells, off, this._mapConfig.zones[i].grid);
+          if (ez.sensitivity !== oz.sensitivity) out.sensitivity = ez.sensitivity;
+          if (ez.label.trim() !== oz.label) out.label = ez.label.trim();
+          if ((ez.color || 0) !== (oz.color || 0)) out.color = ez.color || 0;
+          if ((ez.type || "") !== (oz.type || "")) out.type = ez.type || "";
+          return out;
+        });
+      const unfinished = e.zones.find((z) => z.adding && (!z.label.trim() || !countCells(z.cells)));
+      if (unfinished) {
+        e.error = "Name the new zone and paint its area, or press Don't add this zone.";
+        this._renderEditor();
+        return;
+      }
+      const long = (payload.zones || []).find((z) => z.label && new TextEncoder().encode(z.label).length > 31);
+      if (long) {
+        e.error = `"${long.label}" is too long: zone names can be at most 31 bytes.`;
+        this._renderEditor();
+        return;
+      }
+    }
+    e.saving = true;
+    e.error = null;
+    e.conflict = null;
+    e.confirmReset = false;
+    this._renderEditor();
+    if (!reset && !e.forceSave) {
+      const conflict = await this._checkConflict(e, this._changes());
+      if (this._edit !== e) return;
+      if (conflict) {
+        e.saving = false;
+        e.conflict = conflict;
+        this._renderEditor();
+        return;
+      }
+    }
+    e.forceSave = false;
+    try {
+      const res = await this._hass.callService("esphome", `${r.servicePrefix}_set_map_config`, { config: JSON.stringify(payload) }, undefined, false, true);
+      const out = res?.response || {};
+      if (!out.success) throw new Error(out.error || "the sensor didn't accept the map");
+      const naming = reset ? this._zoneNamingForReset(e) : this._zoneNaming(e);
+      this._mapConfig = out.map || null;
+      this._resolved = null;
+      this._edit = null;
+      this._clearStash();
+      this._watchWindow(false);
+      this._els.editor.hidden = true;
+      this._panelSig = null;
+      this._toast(reset ? "Map reset to the YAML grids" : "Map saved to the sensor");
+      if (naming.length) this._nameZones(r.deviceId, naming);
+      if (!this._mapConfig) this._fetchMap();
+      this._renderStatic(true);
+      this._renderPanels();
+    } catch (err) {
+      e.saving = false;
+      e.forceSave = false;
+      e.error = `Couldn't save: ${err?.message || err}`;
+      this._renderEditor();
+    }
+  }
+}
+
+const STYLES = `
+  :host { --fp2-floor: rgba(127,127,127,0.07); --fp2-line: rgba(127,127,127,0.16); --fp2-text2: var(--secondary-text-color); }
+  ha-card { overflow: hidden; padding: 12px 12px 8px; container-type: inline-size; }
+  button { font: inherit; color: inherit; }
+  [hidden] { display: none !important; }
+  .header { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
+  .titles { flex: 1; min-width: 0; }
+  .title { font-size: 1.15rem; font-weight: 500; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .subtitle { font-size: 0.85rem; color: var(--warning-color, #ffa000); }
+  .actions { display: flex; gap: 6px; }
+  .icon-btn { width: 40px; height: 40px; border-radius: 12px; border: none; cursor: pointer; display: grid; place-items: center;
+    background: var(--secondary-background-color, rgba(127,127,127,0.12)); color: var(--primary-text-color); transition: background .2s, color .2s; }
+  .icon-btn:hover { background: rgba(var(--rgb-primary-color, 3,169,244), 0.18); }
+  .icon-btn.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .icon-btn:focus-visible, .chip:focus-visible, .btn:focus-visible, .seg:focus-visible, .legend-item:focus-visible, .zone-row:focus-visible, .target:focus-visible {
+    outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 4px 10px; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px 0 8px; border-radius: 14px; border: 1px solid var(--divider-color);
+    background: transparent; cursor: pointer; font-size: 0.85rem; color: var(--primary-text-color); --mdc-icon-size: 16px; }
+  .chip.good { border-color: transparent; background: rgba(76,175,80,0.18); color: var(--success-color, #43a047); }
+  .chip.accent { border-color: transparent; background: rgba(var(--rgb-primary-color, 3,169,244), 0.16); color: var(--primary-color); }
+  .chip.warn { border-color: transparent; background: rgba(255,152,0,0.18); color: var(--warning-color, #ef6c00); }
+  .chip.bad { border-color: transparent; background: rgba(244,67,54,0.2); color: var(--error-color, #e53935); }
+  .banner { margin: 0 4px 10px; padding: 8px 12px; border-radius: 10px; background: rgba(var(--rgb-primary-color, 3,169,244), 0.1); font-size: 0.85rem;
+    color: var(--primary-text-color); --mdc-icon-size: 16px; }
+  .banner > div + div { margin-top: 4px; }
+  .map-wrap { position: relative; touch-action: pan-y; user-select: none; -webkit-user-select: none;
+    width: 100%; max-width: var(--fp2-maxw, none); aspect-ratio: var(--fp2-ar, 1); margin: 0 auto; container-type: inline-size; }
+  .map-wrap.editing { touch-action: none; }
+  svg.map { display: block; width: 100%; height: 100%; overflow: visible; }
+  .map-wrap.zoomed { overflow: hidden; }
+  .map-wrap.zoomed svg.map { overflow: hidden; }
+  .floor { fill: var(--fp2-floor); }
+  .fov { fill: rgba(var(--rgb-primary-color, 3,169,244), 0.07); }
+  .ring { fill: none; stroke: rgba(var(--rgb-primary-color, 3,169,244), 0.18); stroke-width: 0.03; stroke-dasharray: 0.12 0.12; }
+  .gridline { stroke: var(--fp2-line); stroke-width: 0.02; }
+  .tick { font-size: 0.4px; fill: var(--fp2-text2); }
+  .hatch-bg { fill: rgba(0,0,0,0.12); } .hatch-line { stroke: rgba(127,127,127,0.45); stroke-width: 0.06; }
+  .edge { fill: url(#hatch); }
+  .walls { fill: none; stroke: var(--fp2-text, var(--primary-text-color)); stroke-width: 0.07; stroke-linecap: square; opacity: 0.55; }
+  .icon-btn.zoom[hidden] { display: none; }
+  .interference { fill: rgba(239,83,80,0.18); }
+  .interference-x { stroke: rgba(239,83,80,0.65); stroke-width: 0.05; stroke-linecap: round; }
+  .exit { fill: rgba(76,175,80,0.16); }
+  .exit-line { stroke: rgba(76,175,80,0.8); stroke-width: 0.06; fill: none; }
+  .exit.learned { fill: rgba(76,175,80,0.08); }
+  .exit-line.learned { stroke-dasharray: 0.15 0.12; stroke-opacity: 0.7; }
+  .zone .zone-fill { fill: var(--zc); fill-opacity: 0.12; transition: fill-opacity .3s; }
+  .map-wrap:not(.editing):not(.heat) .zone .zone-fill { cursor: pointer; }
+  .map-wrap:not(.editing):not(.heat) .zone:hover .zone-fill { fill-opacity: 0.24; }
+  .zone .zone-line { stroke: var(--zc); stroke-width: 0.06; stroke-opacity: 0.6; fill: none; stroke-linecap: round; }
+  .zone.occupied .zone-fill { fill-opacity: 0.3; }
+  .zone.occupied .zone-line { stroke-opacity: 1; stroke-width: 0.09; }
+  .zone.selected .zone-fill { fill-opacity: 0.32; }
+  .zone.selected .zone-line { stroke-opacity: 1; stroke-width: 0.1; stroke-dasharray: 0.2 0.12; }
+  .dimmed { opacity: 0.35; }
+  .labels { position: absolute; inset: 0; }
+  .zone-tag { position: absolute; transform: translate(-50%,-50%); display: inline-flex; align-items: center; gap: clamp(3px, 1.2cqw, 5px);
+    padding: 2px clamp(5px, 2.2cqw, 9px); border-radius: 11px; font-size: clamp(0.62rem, 3.4cqw, 0.75rem); font-weight: 600; white-space: nowrap; background: var(--card-background-color, #1c1c1c); color: var(--primary-text-color);
+    border: 1.5px solid var(--zc); box-shadow: 0 1px 3px rgba(0,0,0,.2); transition: background .3s, color .3s; }
+  .zone-tag.occupied { background: var(--zc); color: #fff; border-color: var(--zc); }
+  .zone-tag .count { display: inline-grid; place-items: center; min-width: clamp(12px, 4cqw, 16px); height: clamp(12px, 4cqw, 16px); border-radius: 8px;
+    font-size: clamp(0.58rem, 3cqw, 0.7rem); background: rgba(255,255,255,.25); }
+  .trails polyline { fill: none; stroke: var(--tc); stroke-width: 0.08; stroke-opacity: 0.45; stroke-linecap: round; stroke-linejoin: round; }
+  .sensor rect { fill: var(--primary-color); }
+  .sensor text { font-size: 0.38px; font-weight: 700; fill: var(--text-primary-color, #fff); }
+  .hit { fill: transparent; cursor: crosshair; }
+  .overlay { position: absolute; inset: 0; pointer-events: none; --fp2-dot: clamp(16px, 7.5cqw, 30px); }
+  .target { position: absolute; width: 0; height: 0; pointer-events: auto; transition: left .45s linear, top .45s linear; z-index: 1; cursor: pointer; }
+  .target .dot { position: absolute; width: var(--fp2-dot); height: var(--fp2-dot); transform: translate(-50%,-50%); border-radius: 50%; display: grid; place-items: center;
+    background: var(--tc); color: #111; box-shadow: 0 0 0 3px color-mix(in srgb, var(--tc) 30%, transparent), 0 2px 6px rgba(0,0,0,0.35);
+    transition: transform .3s, opacity .3s; --mdc-icon-size: calc(var(--fp2-dot) * 0.6); }
+  .target.entering .dot { transform: translate(-50%,-50%) scale(0.2); opacity: 0; }
+  .target .ping { position: absolute; width: var(--fp2-dot); height: var(--fp2-dot); transform: translate(-50%,-50%); border-radius: 50%; background: var(--tc); opacity: 0; }
+  .target.moving .ping { animation: ping 1.6s ease-out infinite; }
+  @keyframes ping { 0% { transform: translate(-50%,-50%) scale(1); opacity: .45; } 100% { transform: translate(-50%,-50%) scale(2.2); opacity: 0; } }
+  .target .tip { position: absolute; left: 0; bottom: 20px; transform: translateX(-50%); display: none; flex-direction: column; gap: 1px; white-space: nowrap;
+    background: var(--card-background-color, #222); color: var(--primary-text-color); border: 1px solid var(--divider-color); border-radius: 8px;
+    padding: 6px 9px; font-size: 0.8rem; box-shadow: 0 4px 12px rgba(0,0,0,.25); }
+  .target .tip span { color: var(--fp2-text2); }
+  .target:hover .tip, .target.selected .tip, .target:focus-visible .tip { display: flex; }
+  .map-wrap.editing .target { pointer-events: none; opacity: 0.9; }
+  .map-wrap.editing[data-draw-tool="move"] .hit { cursor: move; }
+  @media (prefers-reduced-motion: reduce) { .target { transition: none; } .target.moving .ping { animation: none; } }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 8px 4px 2px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; border: none; background: none; cursor: pointer; padding: 2px 0; font-size: 0.8rem; color: var(--fp2-text2); }
+  .legend-item.off { opacity: 0.45; text-decoration: line-through; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+  .legend-item.l-zones .swatch { background: ${ZONE_COLORS[0]}; }
+  .legend-item.l-edge .swatch { background: repeating-linear-gradient(45deg, rgba(127,127,127,.55) 0 2px, rgba(0,0,0,.12) 2px 4px); }
+  .legend-item.l-interference .swatch { background: rgba(239,83,80,0.55); }
+  .legend-item.l-exit .swatch { background: rgba(76,175,80,0.6); }
+  .legend-item.l-objects .swatch { background: rgba(150,150,160,0.25); border: 1px solid rgba(170,170,180,0.85); }
+  .legend-item.l-targets .swatch { background: ${TARGET_COLORS[0]}; border-radius: 50%; }
+  .legend-item.l-trails .swatch { background: linear-gradient(90deg, transparent, ${TARGET_COLORS[0]}); height: 3px; }
+  .panel:empty { display: none; }
+  .panel { padding: 8px 0 2px; }
+  .zones { display: flex; flex-direction: column; gap: 4px; }
+  .zone-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: none; border-radius: 10px; cursor: pointer;
+    background: var(--secondary-background-color, rgba(127,127,127,0.08)); text-align: left; }
+  .zone-row.occupied { background: color-mix(in srgb, var(--zc) 16%, transparent); }
+  .zone-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--zc); flex: none; }
+  .zone-name { font-weight: 500; }
+  .zone-detail { flex: 1; color: var(--fp2-text2); font-size: 0.85rem; }
+  .zone-state { font-size: 0.8rem; color: var(--fp2-text2); }
+  .zone-row.occupied .zone-state { color: var(--zc); font-weight: 600; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; }
+  .stat { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 8px; align-items: center; padding: 10px; border: none;
+    border-radius: 12px; background: var(--secondary-background-color, rgba(127,127,127,0.08)); cursor: pointer; text-align: left; }
+  .stat ha-icon { grid-row: span 2; color: var(--state-icon-color, var(--primary-color)); }
+  .stat .v { font-size: 1.1rem; font-weight: 500; }
+  .stat .v small { font-size: 0.75rem; color: var(--fp2-text2); margin-left: 2px; }
+  .stat .l { font-size: 0.75rem; color: var(--fp2-text2); }
+  .editor { margin-top: 8px; padding: 10px; border-radius: 12px; background: var(--secondary-background-color, rgba(127,127,127,0.08));
+    display: flex; flex-direction: column; gap: 10px; }
+  .segs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .seg { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--divider-color);
+    background: var(--card-background-color); cursor: pointer; font-size: 0.85rem; --mdc-icon-size: 16px; }
+  .seg.active { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
+  .segs.small .seg { padding: 4px 10px; }
+  .hint { font-size: 0.85rem; color: var(--fp2-text2); }
+  .hint.small { font-size: 0.78rem; margin-top: -4px; }
+  .zone-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+  .zone-pick { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 16px; border: 1px solid var(--divider-color);
+    background: var(--card-background-color); cursor: pointer; font-size: 0.85rem; }
+  .zone-pick small { color: var(--fp2-text2); }
+  .zone-pick.occupied .zone-live { color: var(--zc); font-weight: 500; }
+  .zone-pick.add small { color: inherit; opacity: 0.75; }
+  .row.draw { column-gap: 14px; row-gap: 6px; }
+  .subhead { font-weight: 500; font-size: 0.9rem; margin-top: 4px; }
+  .note.guide { border-color: var(--primary-color); }
+  .btn.small { padding: 4px 10px; font-size: 0.85rem; }
+  .guide-offer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .kbd-cursor { fill: none; stroke: var(--primary-color); stroke-width: 0.08; }
+  .kbd-box { fill: color-mix(in srgb, var(--primary-color) 18%, transparent); stroke: var(--primary-color); stroke-width: 0.04; stroke-dasharray: 0.12 0.08; }
+  svg.map:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  svg.map:not(:focus) .kbd-cursor, svg.map:not(:focus) .kbd-box { display: none; }
+  .obj { --oc: color-mix(in srgb, var(--primary-text-color, #ddd) 62%, transparent);
+    --of: color-mix(in srgb, var(--primary-text-color, #ddd) 7%, transparent);
+    --os: color-mix(in srgb, var(--primary-text-color, #ddd) 20%, transparent); }
+  .obj .o-body { fill: var(--of); stroke: var(--oc); stroke-width: 0.035; }
+  .obj .o-solid { fill: var(--os); stroke: var(--oc); stroke-width: 0.03; }
+  .obj .o-soft { fill: color-mix(in srgb, var(--primary-text-color, #ddd) 13%, transparent); stroke: var(--oc); stroke-width: 0.025; }
+  .obj .o-swing { fill: color-mix(in srgb, var(--primary-text-color, #ddd) 4%, transparent); }
+  .obj .o-line { fill: none; stroke: var(--oc); stroke-width: 0.025; }
+  .obj .o-gap { fill: var(--card-background-color, #1c1c1c); stroke: none; }
+  .obj .o-leaf { fill: none; stroke: var(--oc); stroke-width: 0.05; stroke-linecap: round; }
+  .obj .o-swing { stroke: var(--oc); stroke-width: 0.02; stroke-dasharray: 0.06 0.05; }
+  .obj .o-glass { fill: rgba(120,180,230,0.22); stroke: rgba(140,190,235,0.9); stroke-width: 0.03; }
+  .obj .o-wave { fill: none; stroke: var(--oc); stroke-width: 0.035; stroke-linecap: round; }
+  .obj .o-leafy { fill: rgba(102,187,106,0.45); stroke: rgba(129,199,132,0.9); stroke-width: 0.02; }
+  .heat-outline .obj .o-body, .heat-outline .obj .o-solid, .heat-outline .obj .o-soft, .heat-outline .obj .o-swing { fill: none; }
+  .obj.selected { --oc: var(--primary-color); }
+  .obj-sel { fill: none; stroke: var(--primary-color); stroke-width: 0.03; stroke-dasharray: 0.08 0.06; }
+  .obj-handle { fill: var(--primary-color); stroke: var(--card-background-color, #fff); stroke-width: 0.04; }
+  .obj-tag { position: absolute; display: flex; align-items: center; gap: 2px; overflow: hidden; text-shadow: 0 0 3px var(--card-background-color, #000);
+    color: var(--fp2-text2, var(--secondary-text-color)); font-size: clamp(9px, 2.4cqw, 11px); line-height: 1.1; pointer-events: none; white-space: nowrap; }
+  .obj-tag span { overflow: hidden; text-overflow: ellipsis; }
+  .obj-tag ha-icon { flex: none; --mdc-icon-size: clamp(12px, 3.6cqw, 18px); }
+  .obj-tag.selected { color: var(--primary-color); }
+  .obj-palette { display: flex; flex-wrap: wrap; gap: 4px; }
+  .obj-palette .seg.obj-add { flex-direction: column; gap: 0; padding: 3px 4px 2px; min-width: 46px; font-size: 10px; line-height: 1.2; }
+  .obj-palette .seg.obj-add ha-icon { --mdc-icon-size: 20px; }
+  .obj-tag.typed { opacity: 0.75; }
+  .fp2-tip { position: fixed; z-index: 10; max-width: min(260px, 80vw); padding: 5px 8px; border-radius: 6px; pointer-events: none;
+    background: var(--primary-text-color, #222); color: var(--card-background-color, #fff); font-size: 12px; line-height: 1.35;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3); white-space: normal; }
+  .fp2-tip[hidden] { display: none; }
+  .editbar { margin-bottom: 6px; }
+  .calib { margin: 0 0 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--primary-color);
+    background: color-mix(in srgb, var(--primary-color) 10%, var(--card-background-color, #fff)); display: flex; flex-direction: column; gap: 6px; }
+  .calib.done { border-color: var(--success-color, #43a047); background: color-mix(in srgb, var(--success-color, #43a047) 10%, var(--card-background-color, #fff)); }
+  .calib.failed { border-color: var(--warning-color, #ffa600); background: color-mix(in srgb, var(--warning-color, #ffa600) 10%, var(--card-background-color, #fff)); }
+  .calib-head { display: flex; align-items: center; gap: 8px; }
+  .calib-head ha-icon { --mdc-icon-size: 20px; color: var(--primary-color); }
+  .calib.done .calib-head ha-icon { color: var(--success-color, #43a047); }
+  .calib.failed .calib-head ha-icon { color: var(--warning-color, #ffa600); }
+  .calib-time { font-size: 0.85rem; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+  .calib-text { font-size: 0.88rem; color: var(--secondary-text-color); }
+  .calib-bar { height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--primary-color) 20%, transparent); overflow: hidden; }
+  .calib-fill { height: 100%; background: var(--primary-color); border-radius: 3px; transition: width 0.9s linear; }
+  .calib-bar.indeterminate .calib-fill { animation: calib-slide 1.4s ease-in-out infinite; }
+  @keyframes calib-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+  .calib-new { fill: color-mix(in srgb, var(--primary-color) 35%, transparent); stroke: var(--primary-color); stroke-width: 0.06; animation: calib-pulse 1.6s ease-in-out 3; }
+  @keyframes calib-pulse { 50% { fill: color-mix(in srgb, var(--primary-color) 10%, transparent); } }
+  .row-end { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .obj-tools { position: absolute; display: flex; gap: 4px; padding: 3px; border-radius: 10px; z-index: 3; pointer-events: auto;
+    background: var(--card-background-color, #222); box-shadow: 0 1px 6px rgba(0,0,0,0.35); border: 1px solid var(--divider-color); }
+  .obj-tools.above { transform: translate(-50%, calc(-100% - 6px)); }
+  .obj-tools.below { transform: translate(-50%, 6px); }
+  .obj-tools .icon-btn { width: 34px; height: 34px; }
+  .zone-pick ha-icon { --mdc-icon-size: 18px; }
+  .obj-palette .seg { padding: 4px 8px; font-size: 0.85rem; }
+  .obj-palette .seg.icon-only { padding: 5px 7px; }
+  .swatches { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .swatch-pick { width: 24px; height: 24px; border-radius: 50%; border: 2px solid transparent; background: var(--sc); cursor: pointer; padding: 0; }
+  .swatch-pick.auto { width: auto; height: 24px; border-radius: 12px; padding: 0 8px; background: none; border: 1px solid var(--divider-color); color: var(--primary-text-color); font: inherit; font-size: 0.8rem; }
+  .swatch-pick.active { border-color: var(--primary-text-color); box-shadow: 0 0 0 2px var(--card-background-color) inset; }
+  .swatch-pick.auto.active { border-color: var(--primary-color); color: var(--primary-color); }
+  input.num { width: 5.5em; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); font: inherit; }
+  .btn.icon { padding: 6px 8px; }
+  .note.warn-note { border-color: var(--warning-color, #ffa000); }
+  .zone-pick.active { border-color: var(--zc); box-shadow: inset 0 0 0 1px var(--zc); }
+  .zone-pick.draft { border-style: dashed; }
+  .zone-pick.add { color: var(--primary-color); border-style: dashed; }
+  .zone-pick.add:disabled { color: var(--fp2-text2); cursor: default; }
+  .zone.draft .zone-line { stroke-dasharray: 0.18 0.12; }
+  .note { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; line-height: 1.35; padding: 8px 10px; border-radius: 8px;
+    background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.08); border: 1px solid rgba(var(--rgb-primary-color, 3, 169, 244), 0.25); }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-label { font-size: 0.85rem; color: var(--fp2-text2); }
+  .spacer { flex: 1; }
+  .btn { display: inline-flex; align-items: center; gap: 4px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--divider-color);
+    background: var(--card-background-color); cursor: pointer; font-size: 0.85rem; --mdc-icon-size: 16px; }
+  .btn.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 500; }
+  .btn.danger { background: var(--error-color, #e53935); border-color: transparent; color: #fff; }
+  .btn.subtle { border-color: transparent; background: none; color: var(--fp2-text2); }
+  .btn[disabled] { opacity: 0.45; cursor: default; }
+  .yaml { width: 100%; box-sizing: border-box; font-family: var(--code-font-family, monospace); font-size: 0.8rem; border-radius: 8px;
+    border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); padding: 8px; resize: vertical; }
+  .error { color: var(--error-color, #e53935); font-size: 0.85rem; }
+  .warn { font-size: 0.8rem; color: var(--warning-color, #ffa000); }
+  code { font-family: var(--code-font-family, monospace); font-size: 0.9em; }
+  .zone-name-row input { flex: 1; min-width: 140px; font: inherit; font-size: 0.9rem; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--divider-color); background: var(--card-background-color); color: var(--primary-text-color); }
+  .legend.heat .swatch { box-sizing: border-box; }
+  .legend.heat .l-zones .swatch { background: none; border: 1.5px dashed var(--primary-text-color); opacity: 0.7; }
+  .legend.heat .l-interference .swatch { background: none; border: 1.5px solid rgba(239,83,80,0.75); }
+  .legend.heat .l-exit .swatch { background: none; border: 1.5px solid rgba(76,175,80,0.8); }
+  .heat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 4px 10px; }
+  .map-wrap.heat .target, .map-wrap.heat .zone-tag { pointer-events: none; }
+  .map-wrap.heat .target .ping { display: none; }
+  .map-wrap.heat .zone-tag { opacity: 0.85; }
+  .map-wrap.loading .heat-cells { opacity: 0.5; transition: opacity .2s; }
+  .zone.heat-outline .zone-fill { fill: none; }
+  .zone.heat-outline .zone-line { stroke: var(--primary-text-color); stroke-opacity: 0.55; stroke-width: 0.05; stroke-dasharray: 0.16 0.1; }
+  .interference-line { stroke: rgba(239,83,80,0.75); stroke-width: 0.05; fill: none; }
+  .heat-hover { fill: none; stroke: var(--primary-text-color); stroke-width: 0.05; pointer-events: none; }
+  .heat-tip { position: absolute; transform: translate(-50%, calc(-100% - 6px)); display: flex; flex-direction: column; gap: 1px; white-space: nowrap;
+    background: var(--card-background-color, #222); color: var(--primary-text-color); border: 1px solid var(--divider-color); border-radius: 8px;
+    padding: 6px 9px; font-size: 0.8rem; box-shadow: 0 4px 12px rgba(0,0,0,.25); pointer-events: none; z-index: 2; }
+  .heat-tip span { color: var(--fp2-text2); }
+  .heat-scale { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--fp2-text2); margin-right: 8px; }
+  .heat-scale-title { color: var(--primary-text-color); }
+  .heat-ramp { display: inline-flex; gap: 2px; }
+  .heat-ramp span { width: 14px; height: 10px; border-radius: 2px; }
+  .heat-summary { display: flex; flex-direction: column; gap: 8px; }
+  .heat-table-wrap { overflow-x: auto; }
+  .heat-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  @container (max-width: 420px) { .heat-table th, .heat-table td { padding: 5px 3px; font-size: 0.8rem; } }
+  @container (max-width: 300px) {
+    .header { gap: 4px; padding: 0 2px 4px; flex-wrap: wrap; }
+    .titles { flex: 1 1 8em; }
+    .title { font-size: 1rem; }
+    .actions { gap: 4px; }
+    .icon-btn { width: 32px; height: 32px; border-radius: 10px; --mdc-icon-size: 18px; }
+    .chips { gap: 4px; padding: 0 2px 8px; }
+    .chip { height: 24px; padding: 0 8px 0 6px; font-size: 0.75rem; --mdc-icon-size: 14px; }
+    .legend { gap: 2px 8px; padding: 6px 2px 2px; }
+    .legend-item { font-size: 0.72rem; gap: 4px; }
+    .zone-row { flex-wrap: wrap; gap: 2px 8px; padding: 7px 8px; }
+    .zone-detail { flex-basis: 100%; order: 3; padding-left: 18px; font-size: 0.78rem; }
+    .zone-state { margin-left: auto; }
+  }
+  .heat-table th { text-align: left; font-weight: 500; color: var(--fp2-text2); padding: 4px 6px; border-bottom: 1px solid var(--divider-color); }
+  .heat-table td { padding: 6px; border-bottom: 1px solid var(--fp2-line); }
+  .heat-table td .zone-dot { display: inline-block; margin-right: 6px; vertical-align: middle; }
+  .heat-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .heat-table th:not(:first-child) { text-align: right; }
+  .heat-table .strong { font-weight: 600; }
+  .sel { font: inherit; font-size: 0.85rem; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--divider-color);
+    background: var(--card-background-color); color: var(--primary-text-color); }
+  .when { display: flex; flex-direction: column; gap: 6px; }
+  .when-best { font-size: 0.8rem; color: var(--fp2-text2); }
+  .when-chart { position: relative; }
+  .when-svg { display: block; width: 100%; height: auto; }
+  .when-label { font-size: 0.55px; fill: var(--fp2-text2); }
+  .when-cell.empty { fill: var(--fp2-floor); }
+  .when-tip { position: absolute; transform: translate(-50%, calc(-100% - 4px)); display: flex; flex-direction: column; white-space: nowrap; pointer-events: none;
+    background: var(--card-background-color, #222); color: var(--primary-text-color); border: 1px solid var(--divider-color); border-radius: 8px;
+    padding: 5px 8px; font-size: 0.8rem; box-shadow: 0 4px 12px rgba(0,0,0,.25); z-index: 2; }
+  .when-tip span { color: var(--fp2-text2); }
+  .heat-top { font-size: 0.85rem; }
+  .heat-top ol { margin: 4px 0 0; padding-left: 20px; }
+  .heat-top li { margin: 2px 0; color: var(--fp2-text2); }
+  .heat-top li b { color: var(--primary-text-color); font-weight: 600; }
+`;
+
+class AqaraFP2CardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = { ...config };
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this._form) this._form.hass = hass;
+    else this._render();
+  }
+
+  _render() {
+    if (!this._hass || !this._config) return;
+    if (!this._form) {
+      this._form = document.createElement("ha-form");
+      this._form.computeLabel = (s) =>
+        ({
+          device: "FP2 device",
+          title: "Title (default: the device name)",
+          auto_tracking: "Live tracking while the card is visible",
+          show_trails: "Movement trails",
+          show_zone_list: "Zone list",
+          show_grid: "Grid lines",
+          show_zone_labels: "Zone labels",
+          display_mode: "Map area",
+        })[s.name] || s.name;
+      this._form.addEventListener("value-changed", (ev) => {
+        const config = { ...this._config, ...ev.detail.value };
+        if (config.device) delete config.entity_prefix;
+        for (const k of Object.keys(config)) if (config[k] === "" || config[k] === undefined) delete config[k];
+        this._config = config;
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
+      });
+      this.append(this._form);
+    }
+    this._form.hass = this._hass;
+    this._form.schema = [
+      { name: "device", selector: { device: { filter: { integration: "esphome" } } } },
+      { name: "title", selector: { text: {} } },
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "auto_tracking", selector: { boolean: {} } },
+          { name: "show_trails", selector: { boolean: {} } },
+          { name: "show_zone_list", selector: { boolean: {} } },
+          { name: "show_zone_labels", selector: { boolean: {} } },
+          { name: "show_grid", selector: { boolean: {} } },
+        ],
+      },
+      {
+        name: "display_mode",
+        selector: {
+          select: {
+            mode: "dropdown",
+            options: [
+              { value: "full", label: "Whole radar area" },
+              { value: "zoomed", label: "Room only (crop excluded cells)" },
+            ],
+          },
+        },
+      },
+    ];
+    this._form.data = { show_trails: true, show_zone_list: true, show_zone_labels: true, show_grid: true, display_mode: "full", ...this._config };
+  }
+}
+
+// Lets a second copy of the card tell which version is already loaded.
+AqaraFP2Card.version = CARD_VERSION;
+
+const loadedCard = customElements.get("aqara-fp2-card");
+if (loadedCard) {
+  // Another copy (an older separate download, or the integration's bundled
+  // copy) registered first. The browser keeps that one.
+  if (loadedCard.version !== CARD_VERSION) {
+    console.warn(
+      `AQARA-FP2-CARD: card ${loadedCard.version || "2.0 or older"} is already loaded from another copy, so this ${CARD_VERSION} copy is not used. ` +
+        "Remove the separate card download (Marketplace, category Dashboard) or its dashboard resource, then reload: " +
+        "https://github.com/JameZUK/esphome_fp2_ng/blob/main/docs/home-assistant.md#install"
+    );
+  }
+} else {
+  customElements.define("aqara-fp2-card", AqaraFP2Card);
+  customElements.define("aqara-fp2-card-editor", AqaraFP2CardEditor);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "aqara-fp2-card",
+    name: "Aqara FP2",
+    description: "Live radar map of an Aqara FP2 (esphome_fp2_ng) with zones, people and a map editor",
+    preview: false,
+    documentationURL: "https://github.com/JameZUK/esphome_fp2_ng/blob/main/docs/dashboard.md",
+  });
+  console.info(`%c AQARA-FP2-CARD %c ${CARD_VERSION} `, "background:#4f8ef7;color:#fff;border-radius:3px 0 0 3px", "background:#444;color:#fff;border-radius:0 3px 3px 0");
+}
