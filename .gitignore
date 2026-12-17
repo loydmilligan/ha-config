@@ -19,6 +19,8 @@ secrets.yaml
 *.db
 *.db-shm
 *.db-wal
+# Damaged recorder copies HA sets aside (home-assistant_v2.db.corrupt.<time>): household history
+*.db.corrupt*
 
 # Logs
 *.log
@@ -39,6 +41,9 @@ esphome/.esphome/
 
 # HACS
 custom_components/hacs/
+# Dashboard cards HACS downloads: some are root-only and break `git add -A` on the CM4.
+# Cards committed before 2026-12-16 stay tracked.
+www/community/
 
 # OS/editor files
 .HA_VERSION
